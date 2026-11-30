@@ -42,13 +42,14 @@ import {
   parseTz,
   partnersOf,
   syncRequest,
+  sharedParents,
   syncRows,
   upsertSeen,
   usageFrom,
 } from '../hooks/model'
 import { mirrorSessions, orgDirOf, parseSpec, type MirrorIo, type SessionSpec } from '../hooks/mirror'
 import { accountCard, backupTiles, fit, header, initial, ownerHero, rankRow, slotOf, switchHero, syncFlow, useIcon } from '../hooks/visual'
-import { ANY, cleanFolder, draftGroups, normalizePolicy, projectOf, remoteKey, ruleFor, setRule, verdictFor } from '../hooks/policy'
+import { ANY, cleanFolder, draftGroups, insideAny, normalizePolicy, projectOf, remoteKey, ruleFor, setRule, verdictFor } from '../hooks/policy'
 import { isNewPage, pageQuestion, parseIndex, pendingTwin, projectSlug, titleOf, urlIn } from '../hooks/pages'
 import { claudeInstall, claudeLookup, newCredentialId, newestFirst, planTerminal, removeFile, removeToolBackup, secretDelete, wrapperText } from '../hooks/terminal'
 
@@ -394,6 +395,27 @@ describe('同步', () => {
     ])
   })
 
+  test('資料夾清單：兩個以上資料夾共同的上層也列出來，對話數連子資料夾一起算', async () => {
+    const profiles = [
+      { account: 'a', org: 'o1', sessions: 6, lastActivity: 1, folders: [{ path: '/home/me/projects/api', sessions: 4, lastActivity: 1 }, { path: '/home/me/projects', sessions: 2, lastActivity: 1 }], names: [], deleted: [] },
+      { account: 'b', org: 'o2', sessions: 3, lastActivity: 1, folders: [{ path: '/home/me/projects/web', sessions: 3, lastActivity: 1 }, { path: '/side', sessions: 1, lastActivity: 1 }], names: [], deleted: [] },
+    ]
+    expect(syncRows(profiles, 'a', ['b'], []).map(r => [r.path, r.mine, r.theirs])).toEqual([
+      ['/home/me/projects', 6, [3]], // 自己 2 則＋api 4 則；web 3 則在另一邊
+      ['/home/me/projects/api', 4, [0]],
+      ['/home/me/projects/web', 0, [3]],
+      ['/side', 0, [1]],
+    ])
+  })
+
+  test('共同的上層資料夾：不列根目錄、磁碟機、點開頭的；涵蓋一樣多時只留深的', async () => {
+    expect(sharedParents(['/home/me/p/a', '/home/me/p/b', '/home/me/p'])).toEqual(['/home/me/p'])
+    expect(sharedParents(['/a', '/b'])).toEqual([])
+    expect(sharedParents(['C:\\Users\\me\\P\\x', 'C:\\Users\\me\\P\\y'])).toEqual(['C:\\Users\\me\\P'])
+    expect(sharedParents(['/w/app/.claude/worktrees/x', '/w/app/.claude/worktrees/y'])).toEqual(['/w/app'])
+    expect(sharedParents(['/w/app', '/w/app/.claude/worktrees/y', '/w/other'])).toEqual(['/w', '/w/app'])
+  })
+
   test('還沒搬過來的：目標沒有同名紀錄、也沒刪過的才算；同步夥伴不列；搬完的帳號不列；不知道目標是誰就不列', async () => {
     const prof = (account: string, names: string[], deleted: string[] = [], lastActivity = 1) => ({ account, org: `o-${account}`, sessions: names.length, lastActivity, folders: [], names, deleted })
     const profiles = [
@@ -660,6 +682,17 @@ describe('新頁被歸屬擋下時問的選項', () => {
 })
 
 describe('自動同步：複製側欄紀錄', () => {
+  test('挑的資料夾含子資料夾：挑 /w 就帶 /w/api 的，/wx 不算', async () => {
+    expect([insideAny('/w/api', ['/w']), insideAny('/w', ['/w']), insideAny('/wx', ['/w']), insideAny('C:\\w\\api', ['C:\\w'])]).toEqual([true, true, false, true])
+    const m = memFs({
+      '/a/local_x.json': { text: r('x', { cwd: '/w/api' }), mtime: 10 },
+      '/a/local_y.json': { text: r('y', { cwd: '/w' }), mtime: 10 },
+      '/a/local_z.json': { text: r('z', { cwd: '/wx' }), mtime: 10 },
+    }, ['/a', '/b'])
+    expect(await mirrorSessions(m.io, SPEC, '/a', '/b', '/', ['/w'], TRASH, {})).toEqual({ created: 2, updated: 0, deleted: 0 })
+    expect(Object.keys(m.files).filter(k => k.startsWith('/b/local_')).sort()).toEqual(['/b/local_x.json', '/b/local_y.json'])
+  })
+
   test('換帳號後方向反過來：同步自己寫過去、app 沒動過的複本不寫回去；app 改過的照常帶回來', async () => {
     const m = memFs({
       '/a/local_x.json': { text: r('x', { title: 'X' }), mtime: 10 },

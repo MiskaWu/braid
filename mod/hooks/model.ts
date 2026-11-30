@@ -15,6 +15,7 @@ import type {
   BraidUses,
   BraidWindow,
 } from '../types'
+import { inside } from './policy'
 
 // 帳號的顏色：Claude 設計系統的類別色前五個，順序照驗證過的那組（dataviz 驗證器：深淺兩種底色、色弱模擬都分得開）。
 // 存的是淺色主題的值；面板的 SVG 在深色主題換成 dark。畫面上一律另外寫帳號名稱，不只靠顏色。
@@ -579,15 +580,38 @@ export function syncRequest(
   return { from: partner, projects: sync.folders, presets: 'folders' }
 }
 
-/** 同步範圍的勾選清單：所有一起同步的帳號的資料夾聯集，勾過的排前面，其餘照對話數排。 */
+/**
+ * 同步範圍的勾選清單：所有一起同步的帳號的資料夾聯集，加上兩個以上資料夾共同的上層資料夾（挑它就含底下全部）。
+ * 對話數連子資料夾一起算，和同步實際帶的範圍一樣（policy.ts 的 inside）。勾過的排前面，其餘照對話數排。
+ */
 export function syncRows(profiles: readonly BraidProfile[], mine: string, partners: readonly string[], picked: readonly string[]): SyncRow[] {
   const a = foldersOf(profiles, mine)
   const others = partners.map(id => foldersOf(profiles, id))
-  const paths = new Set([...a.keys(), ...others.flatMap(m => [...m.keys()]), ...picked])
+  const leaves = [...new Set([...a.keys(), ...others.flatMap(m => [...m.keys()])])]
+  const paths = new Set([...leaves, ...sharedParents(leaves), ...picked])
+  const under = (m: Map<string, number>, path: string) => [...m].reduce((n, [k, v]) => n + (inside(k, path) ? v : 0), 0)
   const total = (r: SyncRow) => r.mine + r.theirs.reduce((n, x) => n + x, 0)
   return [...paths]
-    .map(path => ({ path, mine: a.get(path) ?? 0, theirs: others.map(m => m.get(path) ?? 0), checked: picked.includes(path) }))
+    .map(path => ({ path, mine: under(a, path), theirs: others.map(m => under(m, path)), checked: picked.includes(path) }))
     .sort((x, y) => Number(y.checked) - Number(x.checked) || total(y) - total(x) || x.path.localeCompare(y.path))
+}
+
+/**
+ * 兩個以上資料夾共同的上層資料夾。不列根目錄與磁碟機、不列點開頭的（.claude/worktrees 這類），
+ * 涵蓋的資料夾和更深一層的一樣多就只留深的（/home、/home/me 不會跟著 /home/me/projects 一起出現）。
+ */
+export function sharedParents(paths: readonly string[]): string[] {
+  const ups = new Set<string>()
+  for (const p of paths) {
+    for (let i = 1; i < p.length; i++) {
+      if (p[i] !== '/' && p[i] !== '\\') continue
+      const up = p.slice(0, i)
+      if (!/^[A-Za-z]:$/.test(up) && !/[\\/]\./.test(up)) ups.add(up)
+    }
+  }
+  // 涵蓋幾個：連資料夾本身也算（/home/me/projects 自己有對話時，/home/me 不能因此多算一個而留下來）
+  const shared = [...ups].map(up => [up, paths.filter(p => inside(p, up)).length] as const).filter(([, n]) => n >= 2)
+  return shared.filter(([up, n]) => !shared.some(([other, m]) => other !== up && m === n && inside(other, up))).map(([up]) => up)
 }
 
 // ── 遷移：一次性的動作 ──

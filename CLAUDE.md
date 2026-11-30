@@ -143,6 +143,9 @@ tests/                            工具的測試（Node＋classic-level 造資�
 - **資料夾設定只跟著選擇走**：有挑選時，資料夾預設值、最近使用位置只帶選到的專案與環境的資料夾，
   個人專案不能因為「順便」被帶進公司帳號。同步的「全部資料夾」是使用者明確選的，兩個帳號的組織不確定相同時面板要警告；
   範圍只由 `BraidSync` 的 `all`／`folders` 決定：自動同步用 `mirrorTargets`、帶環境的按鈕用 `syncRequest`（`-Projects all -Presets all` 或 `-Presets folders`；三個以上時每個夥伴各一顆）。
+  **挑的資料夾一律含子資料夾**（0.13.0）：比對只經過 `policy.ts` 的 `inside`／`insideAny`，歸屬與同步同一個算法；遷移工具的 `-Projects`
+  參數照同一個算法（`core.js` 的 `picks`、`migrate.ps1` 的 `Test-Picked`），工具自己跳出的勾選清單維持一字不差（勾上層不順便帶子資料夾）。
+  0.13.0 以前同步要一字不差，使用者照歸屬的習慣填 `~/projects`，只帶到 5 則、漏掉底下四百多則。
 - **規則只寫在 `spec.json`**：要拿掉哪些欄位、認得哪些版本，兩個平台的工具與 mod 的自動同步都讀它。
   自動同步更新已有的紀錄時，`dropKeys`、`nullKeys`、`replaceFromTarget` 留目標帳號自己的值（它們綁帳號）。
 - **登入憑證不經過 mod 與模型**：新增帳號在新開的視窗裡由 `tool/cli`、`tool/windows` 的腳本取用；

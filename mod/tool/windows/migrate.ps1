@@ -17,7 +17,7 @@
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File migrate.ps1 -Projects "/home/me/work-a,/home/me/work-b" -Presets none
-  不跳出勾選清單，直接指定要搬的專案資料夾與環境（逗號分隔；all＝全部，none＝都不要，
+  不跳出勾選清單，直接指定要搬的專案資料夾與環境（逗號分隔，資料夾含子資料夾；all＝全部，none＝都不要，
   環境寫 folders＝只帶工作資料夾在指定專案裡的環境）。
 
 .EXAMPLE
@@ -228,9 +228,23 @@ function Get-PresetCandidates($A, $B) {
 # placeDefaults 的鍵是「種類:發行版:資料夾」，資料夾本身可能含冒號（C:\...）
 function Get-DefaultsFolder([string]$Key) { $parts = $Key.Split(':', 3); if ($parts.Count -eq 3) { return $parts[2] } return $Key }
 
+# $Path 是 $Folder 本身或在它底下。和 mod 的 policy.ts inside 同一個算法（-Projects 指定的資料夾含子資料夾）。
+function Test-Inside([string]$Path, [string]$Folder) {
+    if ($Path -ceq $Folder) { return $true }
+    $withSep = if ($Folder -match '[\\/]$') { $Folder } else { "$Folder/" }
+    return $Path.StartsWith($withSep, [StringComparison]::Ordinal) -or $Path.StartsWith("$Folder\", [StringComparison]::Ordinal)
+}
+
+# 選到了沒有：$Keys 一字不差（勾選視窗勾的），$Under 含子資料夾（-Projects 參數給的）。
+function Test-Picked($Keys, $Under, [string]$Path) {
+    if ($Keys.ContainsKey($Path)) { return $true }
+    foreach ($f in @($Under)) { if (Test-Inside $Path $f) { return $true } }
+    return $false
+}
+
 # 把來源狀態 $A 併進目標狀態 $B（就地修改 $B）。目標已有同資料夾的環境就保留目標的。
-# $OnlyIds：只搬這些環境（$null＝候選全部）；$Folders：資料夾設定只搬這些資料夾的（$null＝全部）。
-function Merge-PresetState($A, $B, $OnlyIds, $Folders) {
+# $OnlyIds：只搬這些環境（$null＝候選全部）；$Folders／$Under：資料夾設定只搬這些資料夾的（$Folders 為 $null＝全部，見 Test-Picked）。
+function Merge-PresetState($A, $B, $OnlyIds, $Folders, $Under = @()) {
     $c = Get-PresetCandidates $A $B
     $list = New-Object System.Collections.ArrayList
     foreach ($p in (As-Array $B.presets)) { [void]$list.Add($p) }
@@ -246,7 +260,7 @@ function Merge-PresetState($A, $B, $OnlyIds, $Folders) {
     if (Has $A 'placeDefaults') {
         if (-not (Has $B 'placeDefaults') -or $null -eq $B.placeDefaults) { Set-Prop $B 'placeDefaults' ([pscustomobject]@{}) }
         foreach ($prop in $A.placeDefaults.PSObject.Properties) {
-            if ($null -ne $Folders -and -not $Folders.ContainsKey((Get-DefaultsFolder $prop.Name))) { continue }
+            if ($null -ne $Folders -and -not (Test-Picked $Folders $Under (Get-DefaultsFolder $prop.Name))) { continue }
             if ($null -eq $B.placeDefaults.PSObject.Properties[$prop.Name]) {
                 $B.placeDefaults | Add-Member -NotePropertyName $prop.Name -NotePropertyValue $prop.Value
                 $extra++
@@ -258,7 +272,7 @@ function Merge-PresetState($A, $B, $OnlyIds, $Folders) {
         $seen = @{}
         foreach ($p in (As-Array $B.startedPlaces)) { [void]$places.Add($p); $seen[(Get-PlaceKey $p.target)] = $true }
         foreach ($p in (As-Array $A.startedPlaces)) {
-            if ($null -ne $Folders -and -not ($p.target -and $Folders.ContainsKey([string]$p.target.cwd))) { continue }
+            if ($null -ne $Folders -and -not ($p.target -and (Test-Picked $Folders $Under ([string]$p.target.cwd)))) { continue }
             if (-not $seen.ContainsKey((Get-PlaceKey $p.target))) { [void]$places.Add($p); $newIds[[string]$p.id] = $true; $extra++ }
         }
         Set-Prop $B 'startedPlaces' @($places)
@@ -321,14 +335,15 @@ function Select-Rows([string]$Title, $Rows) {
 }
 
 # 決定要搬哪些。回傳三個集合（$null＝不限）：專案資料夾、對話檔名、環境 id。
+# Under：-Projects 參數給的資料夾，底下的子資料夾也算選到（同步頁挑一個上層資料夾就含全部）。
 function Select-Migration($Copy, $PresetCands, [string]$TargetName) {
-    $result = [pscustomobject]@{ Projects = $null; Sessions = $null; PresetIds = $null }
+    $result = [pscustomobject]@{ Projects = $null; Under = @(); Sessions = $null; PresetIds = $null }
     $listed = @{ 'all' = $true; '' = $true }
     if ($Projects -or $Presets) {
         # 參數直接指定：all＝全部、none＝都不要、其他＝逗號分隔的資料夾或環境名稱
         if ($Projects -and -not $listed.ContainsKey($Projects.Trim().ToLower())) {
             $result.Projects = @{}
-            if ($Projects.Trim().ToLower() -ne 'none') { foreach ($f in $Projects.Split(',')) { $result.Projects[$f.Trim()] = $true } }
+            if ($Projects.Trim().ToLower() -ne 'none') { foreach ($f in $Projects.Split(',')) { $t = $f.Trim(); if ($t) { $result.Projects[$t] = $true; $result.Under += $t } } }
         }
         if ($Presets -and -not $listed.ContainsKey($Presets.Trim().ToLower())) {
             $result.PresetIds = @{}
@@ -336,7 +351,7 @@ function Select-Migration($Copy, $PresetCands, [string]$TargetName) {
                 # folders＝環境跟著資料夾走：只帶工作資料夾在選到的專案裡的（同步用）
                 foreach ($p in $PresetCands) {
                     $cwd = if ((Has $p 'target') -and (Has $p.target 'cwd')) { [string]$p.target.cwd } else { '' }
-                    if ($null -eq $result.Projects -or $result.Projects.ContainsKey($cwd)) { $result.PresetIds[[string]$p.id] = $true }
+                    if ($null -eq $result.Projects -or (Test-Picked $result.Projects $result.Under $cwd)) { $result.PresetIds[[string]$p.id] = $true }
                 }
             } elseif ($Presets.Trim().ToLower() -ne 'none') {
                 $names = @{}; foreach ($n in $Presets.Split(',')) { $names[$n.Trim()] = $true }
@@ -677,7 +692,7 @@ function Main {
     if ($null -ne $sel.Projects -or $null -ne $sel.Sessions) {
         $kept = New-Object System.Collections.ArrayList
         foreach ($x in $copy) {
-            $ok = ($null -eq $sel.Projects -or $sel.Projects.ContainsKey((Get-ProjectKey $x.Data))) -and ($null -eq $sel.Sessions -or $sel.Sessions.ContainsKey($x.File.Name))
+            $ok = ($null -eq $sel.Projects -or (Test-Picked $sel.Projects $sel.Under (Get-ProjectKey $x.Data))) -and ($null -eq $sel.Sessions -or $sel.Sessions.ContainsKey($x.File.Name))
             if ($ok) { [void]$kept.Add($x) }
             else { [void]$skip.Add([pscustomobject]@{ File = $x.File.Name; Title = $(if (Has $x.Data 'title') { $x.Data.title } else { '（無標題）' }); Reason = 'not-selected' }) }
         }
@@ -700,7 +715,7 @@ function Main {
         foreach ($p in $acctCands) { if ($null -eq $sel.PresetIds -or $sel.PresetIds.ContainsKey([string]$p.id)) { $folders[[string]$p.target.cwd] = $true } }
     }
     foreach ($plan in @($presetPlans | Where-Object { $_.Status -eq 'pending' })) {
-        $m = Merge-PresetState $plan.A $plan.B.state $sel.PresetIds $folders
+        $m = Merge-PresetState $plan.A $plan.B.state $sel.PresetIds $folders $sel.Under
         $plan.Added = $m.Added
         if ($m.Added.Count -eq 0 -and $m.Extra -eq 0) { $plan.Status = 'nothing-new'; continue }
         $plan.Status = 'merge'

@@ -78,6 +78,11 @@ BK="$W/backups-fold" run_ps -Projects "/p/a,/p/garden" -Presets folders -PlanJso
 node verify.mjs folders "$W" "$W.before"
 restore_ps "$W/backups-fold"
 
+echo; echo "######## 上層資料夾含子資料夾（專案 /p＋環境 folders：底下的專案、環境、資料夾設定都算）"
+BK="$W/backups-under" run_ps -Projects "/p" -Presets folders -PlanJson "$(wslpath -w "$W/plan.json")" >/dev/null
+node verify.mjs under "$W" "$W.before"
+restore_ps "$W/backups-under"
+
 echo; echo "######## 勾選視窗（測試替身：專案 f、a＋環境 notebook，展開只留 f）"
 # 環境變數要傳進 Windows 的 powershell.exe：WSLENV 列出要帶過去的變數
 BRAID_TEST_PICKS='2,4,6;1' WSLENV="BRAID_TEST_PICKS${WSLENV:+:$WSLENV}" BK="$W/backups-pick" run_ps -PlanJson "$(wslpath -w "$W/plan.json")" >/dev/null

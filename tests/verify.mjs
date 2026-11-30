@@ -117,6 +117,15 @@ if (mode === 'folders') {    // --projects "/p/a,/p/garden" --presets folders：
     startedPlaces: ['sp9', 'sp1'], startedFrom: ['p-atlas-new', 'x1', 'p-garden'],
   })
 }
+if (mode === 'under') {      // --projects "/p" --presets folders：給上層資料夾，底下的子資料夾都算（同步頁挑上層資料夾）
+  await checkSelection('上層資料夾含子資料夾', {
+    copy: ['a', 'c', 'f', 'i'], notSelected: [], archived: ['c'],
+    presets: [['account', 'merge', ['garden', 'notebook', '中文環境'], ['atlas']], ['org', 'none', [], []]],
+    presetNames: ['atlas', 'garden', 'notebook', '中文環境'],
+    placeDefaults: { ...ATLAS, 'local:dev:/p/garden': { modelId: 'm', effort: 'xhigh' }, 'local:dev:/p/a': { modelId: 'A' }, 'local:dev:/p/i': { modelId: 'I' } },
+    startedPlaces: ['sp9', 'sp1'], startedFrom: ['p-atlas-new', 'x1', 'p-garden'],
+  })
+}
 if (mode === 'picked') {     // BRAID_TEST_PICKS="2,4,6;1"：專案 f、a＋環境 notebook，展開後只留 f
   await checkSelection('勾選視窗（測試替身）', {
     copy: ['f'], notSelected: ['a', 'c', 'i'], archived: [],

@@ -33,7 +33,7 @@ import { manualPath, parseDryRun, planLaunch, toolArgs, type ToolRequest } from 
 import { mirrorSessions, orgDirOf, parseSpec, type MirrorIo, type MirrorMemory } from './mirror'
 import { noticeLayout, type Notice } from './band'
 import { accountCard, backupTiles, header, ownerHero, rankRow, switchHero, syncFlow, usageStrip, useIcon, type Window } from './visual'
-import { ANY, draftGroups, dropRule, normalizePolicy, projectOf, ruleFor, sameSide, setRule, verdictFor, type FolderRemotes, type Verdict } from './policy'
+import { ANY, draftGroups, dropRule, insideAny, normalizePolicy, projectOf, ruleFor, sameSide, setRule, verdictFor, type FolderRemotes, type Verdict } from './policy'
 import { isNewPage, pageQuestion, parseIndex, pendingTwin, projectSlug, serializeIndex, titleOf, urlIn, type PageChoice, type PageEntry, type PageIndex } from './pages'
 import {
   absorbTokenTwin,
@@ -1933,7 +1933,7 @@ async function addPicked($: $, target: PickerTarget, text: string): Promise<void
 function drawFolderPicker($: $, ui: UI, target: PickerTarget, view: { title: string; picked: PickerRow[]; choices: PickerRow[]; cwd: string; hint: string }) {
   const { Box, Text, Button, Input, Select } = ui
   const p = target === 'sync' ? 'sy' : 'sw'
-  const has = (path: string) => view.picked.some(r => r.path === path)
+  const has = (path: string) => insideAny(path, view.picked.map(r => r.path))
   return (
     <Box key={`${p}-picker`} flexDirection="column" gap={1}>
       <Box flexDirection="column">
@@ -2115,7 +2115,7 @@ async function drawSync($: $, ui: UI) {
   }
   const drawSyncAll = () => (
     <Box key="sy-all-box" flexDirection="column">
-      {fine(ui, `共 ${rows.length} 個資料夾，之後新的也算。`)}
+      {fine(ui, `共 ${new Set(desktop.profiles.filter(p => p.account === current || partners.includes(p.account)).flatMap(p => p.folders.map(f => f.path))).size} 個資料夾，之後新的也算。`)}
       {crossOrg && <Text color="warning">⚠ 不同組織：全部同步會讓個人與公司的對話互相帶過去。</Text>}
     </Box>
   )
@@ -2123,9 +2123,9 @@ async function drawSync($: $, ui: UI) {
     drawFolderPicker($, ui, 'sync', {
       title: '要同步的資料夾',
       picked: sy.folders.map(path => ({ path, note: counts(path) })),
-      choices: rows.filter(r => !sy.folders.includes(r.path)).map(r => ({ path: r.path, note: counts(r.path) })),
+      choices: rows.filter(r => !insideAny(r.path, sy.folders)).map(r => ({ path: r.path, note: counts(r.path) })),
       cwd,
-      hint: '路徑要和桌面 app 對話的資料夾完全一樣（子資料夾要另外加）。',
+      hint: '挑一個資料夾，底下的子資料夾也一起同步。',
     })
   return (
     <Box flexDirection="column" gap={1}>

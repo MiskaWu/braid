@@ -49,10 +49,20 @@ export function projectOf(cwd: string): string {
   return cleanFolder(m?.[1] ?? cwd)
 }
 
-function inside(path: string, folder: string): boolean {
+/**
+ * path 是 folder 本身或在它底下。braid 裡「挑一個資料夾」一律是這個意思（歸屬的規則、同步挑的資料夾），
+ * 不要另寫一字不差的比對：同一個詞兩種算法，使用者照其中一種填，另一邊就默默漏掉（0.13.0 以前同步就是這樣）。
+ * 遷移工具（mod/tool 兩個平台）的 -Projects 參數照同一個算法。
+ */
+export function inside(path: string, folder: string): boolean {
   if (path === folder) return true
   const withSep = /[\\/]$/.test(folder) ? folder : `${folder}/`
   return path.startsWith(withSep) || path.startsWith(`${folder}\\`)
+}
+
+/** path 在任何一個 folders 裡（含子資料夾）。 */
+export function insideAny(path: string, folders: readonly string[]): boolean {
+  return folders.some(f => inside(path, f))
 }
 
 /** 這個資料夾適用哪一條：含子資料夾，多條符合取最長的。 */

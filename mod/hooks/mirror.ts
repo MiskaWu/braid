@@ -7,6 +7,7 @@
 // 只刪側欄紀錄：停程序、刪 worktree 與分支、刪對話檔，app 在使用者刪的當下已經做了（那些是兩個帳號共用的檔案）。
 // 引擎不准把 $ 傳過 import，所以讀寫檔的函式由 register.tsx 組好傳進來。
 import type { FsEntry } from 'claude-code'
+import { insideAny } from './policy'
 
 export type MirrorIo = {
   list: (path: string) => Promise<readonly FsEntry[]>
@@ -123,7 +124,7 @@ function memo(v: string | undefined): { sig: string; origin: string | null } | n
 export type MirrorResult = { created: number; updated: number; deleted: number; stopped?: true }
 
 /**
- * 把 src 資料夾的側欄紀錄複製到 dst（同一個 app、另一個帳號的資料夾）。scope 是 'all' 或要同步的資料夾。
+ * 把 src 資料夾的側欄紀錄複製到 dst（同一個 app、另一個帳號的資料夾）。scope 是 'all' 或要同步的資料夾（含子資料夾）。
  *
  * 每一筆：
  * - dst 有刪除墓碑（在那邊刪過）→ 不帶回去
@@ -215,7 +216,7 @@ export async function mirrorSessions(
       old = null
     }
     if (!old) continue
-    if (scope !== 'all' && !scope.includes(folderOf(old))) continue
+    if (scope !== 'all' && !insideAny(folderOf(old), scope)) continue
     let stamp = ''
     try {
       stamp = (await io.read(`${src}${sep}${t.name}`)).trim()
@@ -246,7 +247,7 @@ export async function mirrorSessions(
     if (have && f.mtimeMs <= have.mtimeMs) continue
     const rec = await readRec(io, `${src}${sep}${f.name}`)
     if (!rec || !spec.requiredKeys.every(k => k in rec)) continue
-    if (scope !== 'all' && !scope.includes(folderOf(rec))) continue
+    if (scope !== 'all' && !insideAny(folderOf(rec), scope)) continue
     const old = have ? await readRec(io, `${dst}${sep}${f.name}`) : null
     if (old && at(old) > at(rec)) continue
 

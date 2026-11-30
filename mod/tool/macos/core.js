@@ -320,9 +320,23 @@ var CDM = (function () {
   // placeDefaults 的鍵是「種類:發行版:資料夾」，資料夾本身可能含冒號
   function defaultsFolder(key) { var i = key.indexOf(':'), j = i < 0 ? -1 : key.indexOf(':', i + 1); return j < 0 ? key : key.slice(j + 1); }
 
+  // path 是 folder 本身或在它底下。和 mod 的 policy.ts inside 同一個算法（-Projects 指定的資料夾含子資料夾）。
+  function inside(path, folder) {
+    if (path === folder) return true;
+    var withSep = /[\\/]$/.test(folder) ? folder : folder + '/';
+    return path.indexOf(withSep) === 0 || path.indexOf(folder + '\\') === 0;
+  }
+  // 選到了沒有：keys 一字不差（勾選視窗勾的），under 含子資料夾（-Projects 參數給的）。
+  function picks(keys, under, path) {
+    if (keys[path]) return true;
+    for (var i = 0; i < under.length; i++) if (inside(path, under[i])) return true;
+    return false;
+  }
+
   // 把來源狀態 a 併進目標狀態 b（就地修改 b）。目標已有同資料夾的環境就保留目標的。
-  // onlyIds：只搬這些環境（null＝候選全部）；folders：資料夾設定只搬這些資料夾的（null＝全部）。
-  function mergePresetState(a, b, onlyIds, folders) {
+  // onlyIds：只搬這些環境（null＝候選全部）；folders／under：資料夾設定只搬這些資料夾的（folders 為 null＝全部，見 picks）。
+  function mergePresetState(a, b, onlyIds, folders, under) {
+    under = under || [];
     var c = presetCandidates(a, b), list = arr(b.presets).slice(), added = [], newIds = {}, extra = 0;
     c.candidates.forEach(function (p) {
       if (onlyIds && !onlyIds[String(p.id)]) return;
@@ -332,7 +346,7 @@ var CDM = (function () {
     if (has(a, 'placeDefaults')) {
       if (!b.placeDefaults) b.placeDefaults = {};
       Object.keys(a.placeDefaults || {}).forEach(function (k) {
-        if (folders && !folders[defaultsFolder(k)]) return;
+        if (folders && !picks(folders, under, defaultsFolder(k))) return;
         if (!has(b.placeDefaults, k)) { b.placeDefaults[k] = a.placeDefaults[k]; extra++; }
       });
     }
@@ -340,7 +354,7 @@ var CDM = (function () {
       var places = arr(b.startedPlaces).slice(), seen = {};
       places.forEach(function (p) { seen[placeKey(p.target)] = true; });
       arr(a.startedPlaces).forEach(function (p) {
-        if (folders && !(p.target && folders[String(p.target.cwd)])) return;
+        if (folders && !(p.target && picks(folders, under, String(p.target.cwd)))) return;
         if (!seen[placeKey(p.target)]) { places.push(p); newIds[String(p.id)] = true; extra++; }
       });
       b.startedPlaces = places;
@@ -401,14 +415,15 @@ var CDM = (function () {
   }
 
   // 決定要搬哪些。回傳三個集合（null＝不限）：專案資料夾、對話檔名、環境 id。
+  // under：-Projects 參數給的資料夾，底下的子資料夾也算選到（同步頁挑一個上層資料夾就含全部）。
   function selectMigration(io, ui, opts, copy, presetCands, targetName) {
-    var result = { projects: null, sessions: null, presetIds: null };
+    var result = { projects: null, under: [], sessions: null, presetIds: null };
     function listed(v) { var t = String(v || '').trim().toLowerCase(); return t === '' || t === 'all'; }
     if (opts.projects || opts.presets) {
       // 參數直接指定：all＝全部、none＝都不要、其他＝逗號分隔的資料夾或環境名稱
       if (opts.projects && !listed(opts.projects)) {
         result.projects = {};
-        if (opts.projects.trim().toLowerCase() !== 'none') opts.projects.split(',').forEach(function (f) { result.projects[f.trim()] = true; });
+        if (opts.projects.trim().toLowerCase() !== 'none') opts.projects.split(',').forEach(function (f) { var t = f.trim(); if (t) { result.projects[t] = true; result.under.push(t); } });
       }
       if (opts.presets && !listed(opts.presets)) {
         result.presetIds = {};
@@ -416,7 +431,7 @@ var CDM = (function () {
           // folders＝環境跟著資料夾走：只帶工作資料夾在選到的專案裡的（同步用）
           presetCands.forEach(function (p) {
             var cwd = p.target && p.target.cwd ? String(p.target.cwd) : '';
-            if (!result.projects || result.projects[cwd]) result.presetIds[String(p.id)] = true;
+            if (!result.projects || picks(result.projects, result.under, cwd)) result.presetIds[String(p.id)] = true;
           });
         } else if (opts.presets.trim().toLowerCase() !== 'none') {
           var names = {};
@@ -720,7 +735,7 @@ var CDM = (function () {
       if (sel.projects || sel.sessions) {
         var kept = [];
         copy.forEach(function (x) {
-          var ok = (!sel.projects || sel.projects[projectKey(x.data)]) && (!sel.sessions || sel.sessions[x.name]);
+          var ok = (!sel.projects || picks(sel.projects, sel.under, projectKey(x.data))) && (!sel.sessions || sel.sessions[x.name]);
           if (ok) kept.push(x); else skip.push({ file: x.name, title: titleOf(x.data), reason: 'not-selected' });
         });
         copy = kept;
@@ -744,7 +759,7 @@ var CDM = (function () {
       }
       presetPlans.forEach(function (p) {
         if (p.status !== 'pending') return;
-        var m = mergePresetState(p.a, p.b.state, sel.presetIds, folders);
+        var m = mergePresetState(p.a, p.b.state, sel.presetIds, folders, sel.under);
         p.added = m.added;
         if (!m.added.length && !m.extra) { p.status = 'nothing-new'; return; }
         p.status = 'merge'; p.newJson = JSON.stringify(p.b); p.presets = p.b.state.presets;
