@@ -243,6 +243,10 @@ tests/                            工具的測試（Node＋classic-level 造資�
   回一則 `band.ts` 的 `Notice`，AbovePrompt 的 hook 一處決定排版（`noticeLayout`：放得下攤開、放不下收成一列、沒有列就讓路）、
   往下傳的 `maxRows` 扣掉自己佔的列數、把自己的疊在 `next` 畫回來的上面。加新的提示就在 `bandNotice` 多回一種 `Notice`，
   不要在 hook 裡另外回樹。braid 不攔 `ui.scroll`：共用時整條由引擎捲，別人的內容才捲得到。
+  **Claude Code 2.1.33x 起引擎自己疊**（2026-11-30 查 2.1.332 的引擎）：AbovePrompt 改成每個 mod 各畫一列（`{ ...e, plugin }`，
+  每個都拿到整條的 `maxRows`），引擎再把各列疊進 `AbovePromptList`、超出上限的列自己拿掉；mod 裡叫 `next` 改 `props` 不會傳到別的 mod。
+  braid 照舊扣列數、叫 `next`、疊在上面：新引擎下無害（`next` 回的是引擎節點），舊引擎（2.1.331 以前）還是一條鏈，靠它不把別人擠掉。
+  測試跟著改成驗現在看得到的：braid 在上面、裡層照樣畫得出來且拿到引擎給的列數、兩邊按鈕都按得到（CI 從 2026-11-24 起因此紅過）。
   測試世界墊底的 AbovePrompt 一定畫一行字，`mountBand` 每次掛上都確認它還在——以前墊底是空的 `<Box />`，被蓋掉也看不出來；
   鏈上的另一個 mod 用行內外掛（`tier: 'append'`，站在 braid 裡層）測，別的外掛畫的字從 `ui.drawn()` 的樹讀（`ui.find` 只找 braid 自己的）。
 - **認帳號與換帳號的說法看對話在哪裡跑**（0.11.0）：`seenNow` 依序看 `BRAID_ACCOUNT`、桌面 app 的 `CLAUDE_CODE_ACCOUNT_UUID`、

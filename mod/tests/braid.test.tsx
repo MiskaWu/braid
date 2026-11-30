@@ -1961,6 +1961,10 @@ describe('手機', () => {
 
 
 describe('和其他 mod 共用輸入框上方（baton README 的約定：疊、不佔）', () => {
+  // Claude Code 2.1.33x 起，引擎把每個 mod 的 AbovePrompt 各畫成一列（每個都拿到整條的 maxRows）、自己疊起來（AbovePromptList），
+  // 不再是「最外層包住裡層」的一條鏈：braid 往下傳時扣掉的列數不會傳到別的 mod。這裡驗的是現在看得到的部分：
+  // braid 在上面、裡層照樣畫得出來而且拿到引擎給的列數、兩邊的按鈕都按得到、braid 讓開後就不見。
+  // braid 照舊扣列數再叫 next：舊版引擎（2.1.331 以前）還是一條鏈，那裡靠它不把別人擠掉。
   // 鏈上站在 braid 裡層的另一個 mod（tier append，像裝在 braid 後面的 canopy、ue-agent、baton）：
   // 也照約定疊，把拿到的 maxRows 寫進自己的字，按鈕按下去發一則 toast。register 會被單獨載入，不能用到這個檔裡的任何東西
   const BELOW: Plugin = {
@@ -2041,12 +2045,12 @@ describe('和其他 mod 共用輸入框上方（baton README 的約定：疊、�
   ]
 
   for (const c of CASES) {
-    test(`${c.name}：疊在裡層的 mod 上面，裡層照樣畫得出來、拿到的 maxRows 扣掉了 braid 佔的列數；兩邊的按鈕都按得到`, { plugins: [BELOW] }, async ($, on) => {
+    test(`${c.name}：疊在裡層的 mod 上面，裡層照樣畫得出來、拿到引擎給的 maxRows；兩邊的按鈕都按得到`, { plugins: [BELOW] }, async ($, on) => {
       const w = await c.setup($, on)
       for (const surface of SURFACES) {
         const ui = await mountBand($, surface)
         expect(await shows(ui, c.text)).toBe(true)
-        expect(await below(ui)).toBe(`下層 maxRows=${12 - c.rows}`)
+        expect(await below(ui)).toBe('下層 maxRows=12') // 引擎各畫各的：braid 佔幾列不影響別人拿到的
         const all = texts(await ui.drawn())
         expect(all.findIndex(t => c.text.test(t))).toBeLessThan(all.findIndex(t => t.startsWith('下層 '))) // braid 在上面
         await ui.unmount()
@@ -2056,16 +2060,16 @@ describe('和其他 mod 共用輸入框上方（baton README 的約定：疊、�
       expect(w.toasts).toContain('下層按到了')
       await ui.press({ key: c.dismiss })
       expect(await shows(ui, c.text)).toBe(false)
-      expect(await below(ui)).toBe('下層 maxRows=12') // braid 讓開了，列數還給下層
+      expect(await below(ui)).toBe('下層 maxRows=12') // braid 讓開了，下層照樣在
       await ui.unmount()
     })
   }
 
-  test('窄的時候字折行：braid 佔的列數跟著多，往下傳的跟著少', { plugins: [BELOW] }, async ($, on) => {
+  test('窄的時候字折行：braid 照樣攤開，下層照樣畫得出來', { plugins: [BELOW] }, async ($, on) => {
     await CASES[0]?.setup($, on)
     const ui = await mountBand($, 'terminal', { bodyColumns: 40 })
     expect(await shows(ui, /可以在桌面 app 換成「個人」。/)).toBe(true)
-    expect(await below(ui)).toBe('下層 maxRows=9') // 一段字折成兩列＋按鈕一列
+    expect(await below(ui)).toBe('下層 maxRows=12')
     await ui.unmount()
   })
 
@@ -2077,7 +2081,7 @@ describe('和其他 mod 共用輸入框上方（baton README 的約定：疊、�
       expect(await shows(ui, /可以在桌面 app 換成/)).toBe(false)
       expect(await ui.find({ key: 'band-open' })).toBeDefined()
       expect(await ui.find({ key: 'band-snooze' })).toBeDefined()
-      expect(await below(ui)).toBe('下層 maxRows=1')
+      expect(await below(ui)).toBe('下層 maxRows=2')
       await ui.unmount()
     }
     let ui = await mountBand($, 'desktop', { maxRows: 0 })
