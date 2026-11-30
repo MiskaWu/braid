@@ -100,14 +100,24 @@ export async function orgDirOf(io: MirrorIo, root: string, sep: string, account:
 }
 
 /**
- * 同步自己寫出去的檔：資料夾 → 檔名 → 寫完時的樣子（修改時間:大小）。
+ * 同步自己寫出去的檔：資料夾 → 檔名 → 寫完時的樣子（修改時間:大小）＋「@」＋從哪個資料夾複製來的。
  * 換帳號後方向反過來，來源資料夾裡樣子還是這樣的檔就是同步自己的複本、app 沒動過，不寫回去。
  * 沒有它的話，「修改時間比較新」會把剛複製過去的複本當成新的變更，每次換帳號都把全部紀錄原樣寫回去（2026-10-20 實測）；
  * 寫得越久，越容易撞上 app 存檔與下一次換帳號。也讓遷移工具的「還原」不會被同步抵銷：另一邊的複本沒動過，就不帶回來。
+ * 記下從哪裡來，是為了三個以上的帳號（0.12.0）：複本不寫回它的來源、目標已經有的也不寫，
+ * 但目標還沒有的照樣轉過去（例如後來才加進同步的帳號、上次沒寫成的帳號），不用等換回原本那個帳號。
+ * 0.12.0 以前記的沒有「@」：不知道從哪來，照舊一律不寫出去。
  */
 export type MirrorMemory = Record<string, Record<string, string>>
 
 const look = (f: FsEntry) => `${f.mtimeMs}:${f.size}`
+
+/** 記憶裡的一筆拆成樣子與來源；舊格式沒有來源。 */
+function memo(v: string | undefined): { sig: string; origin: string | null } | null {
+  if (v === undefined) return null
+  const at = v.indexOf('@')
+  return at < 0 ? { sig: v, origin: null } : { sig: v.slice(0, at), origin: v.slice(at + 1) }
+}
 
 /** stopped：目標帳號中途被 app 登入，後面的沒寫（下一次同步方向會反過來）。 */
 export type MirrorResult = { created: number; updated: number; deleted: number; stopped?: true }
@@ -125,7 +135,8 @@ export type MirrorResult = { created: number; updated: number; deleted: number; 
  * 只依 src 明確的刪除紀錄刪，src 讀到空的也不會因此刪東西。刪之前先把那筆原樣存到 trash（備份寫不進去就不刪）。
  * 寫過、刪過的紀錄依封存狀態更新 dst 的封存清單（app 載入時用它先載未封存的）。src 一律不寫。
  * 每一筆（一次新增或更新、一整組刪除步驟、封存清單）動手前問 io.stillInactive()，dst 被 app 登入了就停在那裡。
- * memory 記同步自己寫出去的檔（見 MirrorMemory）：src 裡同步自己寫過、app 沒動過的檔不帶回 dst；寫完把 dst 新寫的記進去。
+ * memory 記同步自己寫出去的檔（見 MirrorMemory）：src 裡同步自己寫過、app 沒動過的檔不帶回它的來源、dst 有的不寫；
+ * dst 還沒有的照樣轉過去（三個以上的帳號）。寫完把 dst 新寫的連同來源記進去。
  */
 export async function mirrorSessions(
   io: MirrorIo,
@@ -174,7 +185,7 @@ export async function mirrorSessions(
     for (const [name, sig] of Object.entries(memory[dst] ?? {})) if (now.has(name)) kept[name] = sig
     for (const name of written) {
       const f = now.get(name)
-      if (f) kept[name] = look(f)
+      if (f) kept[name] = `${look(f)}@${src}`
     }
     memory[dst] = kept
   }
@@ -228,8 +239,10 @@ export async function mirrorSessions(
     if (!isRecord(f.name)) continue
     const id = f.name.slice(0, -'.json'.length)
     if (tombs.has(id.slice(spec.filePrefix.length))) continue
-    if (ours[f.name] === look(f)) continue // 同步自己寫過來、app 沒動過的複本：不寫回去
     const have = dstByName.get(f.name)
+    // 同步自己寫過來、app 沒動過的複本：不寫回它的來源、目標已經有的不寫；不知道來源的（舊格式）一律不寫
+    const copy = memo(ours[f.name])
+    if (copy && copy.sig === look(f) && (copy.origin === null || copy.origin === dst || have)) continue
     if (have && f.mtimeMs <= have.mtimeMs) continue
     const rec = await readRec(io, `${src}${sep}${f.name}`)
     if (!rec || !spec.requiredKeys.every(k => k in rec)) continue

@@ -19,7 +19,12 @@ import {
   isNewer,
   fmtBytes,
   normalizeKeep,
-  mirrorTarget,
+  mirrorTargets,
+  combineMirror,
+  syncedTargets,
+  syncGroup,
+  joinSync,
+  leaveSync,
   nameOf,
   normalizeAccount,
   normalizeFolder,
@@ -35,7 +40,7 @@ import {
   orderedIds,
   isOrgId,
   parseTz,
-  partnerOf,
+  partnersOf,
   syncRequest,
   syncRows,
   upsertSeen,
@@ -90,7 +95,7 @@ describe('讀回儲存的資料', () => {
     // 舊版的 folders／otherFolders 不再讀：回到預設的「全部資料夾都能換到任何帳號」
     expect(normalizeSwitch({ folders: { '/a': 'same-org' }, otherFolders: 'same-org' })).toEqual(DEFAULT_SWITCH)
     // 舊版的 when（換帳號後問／只在按的時候）不再讀：開著就自動同步
-    expect(normalizeSync({ on: true, pair: ['a', 'b', 'c'], folders: ['/x', ''], when: 'manual' })).toEqual({ on: true, pair: ['a', 'b'], all: false, folders: ['/x'] })
+    expect(normalizeSync({ on: true, pair: ['a', 'b', 'c', 'b', ''], folders: ['/x', ''], when: 'manual' })).toEqual({ on: true, pair: ['a', 'b', 'c'], all: false, folders: ['/x'] }) // 三個以上照留，重複的只留一個
     expect(normalizeMirror({ at: 5, active: 'a', to: 'b', toOrg: 'o', created: 2, updated: 'x', problem: 'weird', detail: '' })).toEqual({
       at: 5,
       active: 'a',
@@ -101,6 +106,7 @@ describe('讀回儲存的資料', () => {
       deleted: 0,
       problem: null,
       detail: null,
+      targets: [{ to: 'b', toOrg: 'o', created: 2, updated: 0, deleted: 0, problem: null, detail: null }], // 舊版沒有 targets：用 to 補一筆
     })
     expect([normalizeMirror(null), normalizeMirror({ active: 'a' })]).toEqual([null, null])
     // 同步預設全部；沒有 all 欄位的舊設定，挑過資料夾的維持只同步挑的
@@ -310,12 +316,12 @@ describe('同步', () => {
     expect(syncRequest(sync, null)).toBe(null)
   })
 
-  test('自動同步的方向：從桌面 app 現在登入的帳號到同一對的另一個；沒開、不在這一對、挑資料夾卻沒挑就不做', async () => {
+  test('自動同步的方向：從桌面 app 現在登入的帳號到同一組的其他帳號；沒開、不在這一組、挑資料夾卻沒挑就不做', async () => {
     const sync = { on: true, pair: ['a', 'b'], all: true, folders: [] }
-    expect(mirrorTarget(sync, 'a')).toEqual({ from: 'a', to: 'b', scope: 'all' })
-    expect(mirrorTarget(sync, 'b')).toEqual({ from: 'b', to: 'a', scope: 'all' })
-    expect(mirrorTarget({ ...sync, all: false, folders: ['/x'] }, 'a')).toEqual({ from: 'a', to: 'b', scope: ['/x'] })
-    expect([mirrorTarget({ ...sync, on: false }, 'a'), mirrorTarget(sync, 'c'), mirrorTarget(sync, null), mirrorTarget({ ...sync, all: false }, 'a'), mirrorTarget({ ...sync, pair: ['a', 'a'] }, 'a')]).toEqual([
+    expect(mirrorTargets(sync, 'a')).toEqual({ from: 'a', to: ['b'], scope: 'all' })
+    expect(mirrorTargets(sync, 'b')).toEqual({ from: 'b', to: ['a'], scope: 'all' })
+    expect(mirrorTargets({ ...sync, all: false, folders: ['/x'] }, 'a')).toEqual({ from: 'a', to: ['b'], scope: ['/x'] })
+    expect([mirrorTargets({ ...sync, on: false }, 'a'), mirrorTargets(sync, 'c'), mirrorTargets(sync, null), mirrorTargets({ ...sync, all: false }, 'a'), mirrorTargets({ ...sync, pair: ['a', 'a'] }, 'a')]).toEqual([
       null,
       null,
       null,
@@ -324,9 +330,48 @@ describe('同步', () => {
     ])
   })
 
-  test('同步夥伴是一對帳號裡的另一個；目前帳號不在這一對裡就沒有', async () => {
+  test('三個以上：登入哪一個就寫其他每一個；「換帳號的順序」排前面的先寫，沒排的照設定順序放最後', async () => {
+    const sync = { on: true, pair: ['a', 'b', 'c', 'd'], all: true, folders: [] }
+    expect(mirrorTargets(sync, 'a')?.to).toEqual(['b', 'c', 'd'])
+    expect(mirrorTargets(sync, 'c')?.to).toEqual(['a', 'b', 'd'])
+    expect(mirrorTargets(sync, 'a', ['d', 'c'])?.to).toEqual(['d', 'c', 'b'])
+    expect(mirrorTargets(sync, 'x')).toBe(null)
+  })
+
+  test('同步夥伴：同一組裡的其他帳號；目前帳號不在組裡、組裡不到兩個就沒有', async () => {
     const sync = { on: true, pair: ['a', 'b'], all: false, folders: [] }
-    expect([partnerOf(sync, 'a'), partnerOf(sync, 'b'), partnerOf(sync, 'c'), partnerOf({ ...sync, pair: [] }, 'a')]).toEqual(['b', 'a', null, null])
+    expect([partnersOf(sync, 'a'), partnersOf(sync, 'b'), partnersOf(sync, 'c'), partnersOf({ ...sync, pair: [] }, 'a'), partnersOf({ ...sync, pair: ['a'] }, 'a')]).toEqual([['b'], ['a'], [], [], []])
+    expect(partnersOf({ ...sync, pair: ['a', 'b', 'c'] }, 'b')).toEqual(['a', 'c'])
+    expect([syncGroup({ ...sync, pair: ['a', 'a'] }), syncGroup({ ...sync, pair: ['a', 'b', 'a'] })]).toEqual([[], ['a', 'b']])
+  })
+
+  test('加入、拿掉帳號：目前帳號不在組裡就一起加；剩不到兩個就整組清掉、同步關掉', async () => {
+    const sync = { on: true, pair: ['a', 'b'], all: true, folders: [] }
+    expect(joinSync(sync, 'a', 'c').pair).toEqual(['a', 'b', 'c'])
+    expect(joinSync(sync, 'x', 'c').pair).toEqual(['a', 'b', 'x', 'c'])
+    expect(joinSync(sync, 'a', 'b').pair).toEqual(['a', 'b'])
+    expect(joinSync({ ...sync, pair: [] }, 'a', 'b').pair).toEqual(['a', 'b'])
+    expect(leaveSync({ ...sync, pair: ['a', 'b', 'c'] }, 'b')).toEqual({ ...sync, pair: ['a', 'c'] })
+    expect(leaveSync(sync, 'b')).toEqual({ ...sync, on: false, pair: [] })
+  })
+
+  test('每個帳號各自的結果併起來：筆數加總；有一個沒成不算整次失敗；全部沒成才算；用量提示只算同步成的', async () => {
+    const t = (to: string, over: Record<string, unknown> = {}) => ({ to, toOrg: `o-${to}`, created: 1, updated: 2, deleted: 0, problem: null, detail: null, ...over })
+    const some = combineMirror({ at: 5, active: 'a' }, [t('b', { problem: 'no-target', toOrg: null, created: 0, updated: 0 }), t('c'), t('d')])
+    expect(some).toMatchObject({ at: 5, active: 'a', to: 'c', toOrg: 'o-c', created: 2, updated: 4, problem: null, detail: null })
+    expect(syncedTargets(some, 'a')).toEqual(['c', 'd'])
+    expect(syncedTargets(some, 'b')).toEqual([]) // app 登入的不是這個對話的帳號
+    const none = combineMirror({ at: 5, active: 'a' }, [t('b', { problem: 'failed', detail: 'EBUSY' }), t('c', { problem: 'no-target' })])
+    expect(none).toMatchObject({ to: 'b', problem: 'failed', detail: 'EBUSY' })
+    expect(syncedTargets(none, 'a')).toEqual([])
+    expect(combineMirror({ at: 5, active: 'a' }, [])).toMatchObject({ to: null, problem: null })
+  })
+
+  test('0.12.0 以前存的同步結果（沒有 targets）：用 to 補一筆，提示照樣讀得懂', async () => {
+    const old = normalizeMirror({ at: 1, active: 'a', to: 'b', toOrg: 'o', created: 3, updated: 0, deleted: 1, problem: null, detail: null })
+    expect(old?.targets).toEqual([{ to: 'b', toOrg: 'o', created: 3, updated: 0, deleted: 1, problem: null, detail: null }])
+    expect(syncedTargets(old, 'a')).toEqual(['b'])
+    expect(normalizeMirror({ at: 1, active: 'a', to: null, toOrg: null, created: 0, updated: 0, deleted: 0, problem: 'no-desktop', detail: null })?.targets).toEqual([])
   })
 
   test('資料夾清單：兩邊的聯集，勾過的在前，同一個帳號不同組織的併在一起', async () => {
@@ -335,10 +380,17 @@ describe('同步', () => {
       { account: 'a', org: 'o2', sessions: 1, lastActivity: 1, folders: [{ path: '/x', sessions: 1, lastActivity: 1 }], names: [], deleted: [] },
       { account: 'b', org: 'o3', sessions: 5, lastActivity: 1, folders: [{ path: '/z', sessions: 5, lastActivity: 1 }], names: [], deleted: [] },
     ]
-    expect(syncRows(profiles, 'a', 'b', ['/y']).map(r => [r.path, r.mine, r.theirs, r.checked])).toEqual([
-      ['/y', 1, 0, true],
-      ['/z', 0, 5, false],
-      ['/x', 3, 0, false],
+    expect(syncRows(profiles, 'a', ['b'], ['/y']).map(r => [r.path, r.mine, r.theirs, r.checked])).toEqual([
+      ['/y', 1, [0], true],
+      ['/z', 0, [5], false],
+      ['/x', 3, [0], false],
+    ])
+    // 三個帳號：每個夥伴各自的筆數，加起來排
+    const c = { account: 'c', org: 'o4', sessions: 4, lastActivity: 1, folders: [{ path: '/x', sessions: 4, lastActivity: 1 }], names: [], deleted: [] }
+    expect(syncRows([...profiles, c], 'a', ['b', 'c'], []).map(r => [r.path, r.mine, r.theirs])).toEqual([
+      ['/x', 3, [0, 4]],
+      ['/z', 0, [5, 0]],
+      ['/y', 1, [0, 0]],
     ])
   })
 
@@ -350,10 +402,11 @@ describe('同步', () => {
       prof('done', ['local_a.json'], [], 9),
       prof('partner', ['local_p.json'], [], 7),
     ]
-    expect(migrateSources(profiles, 'new', 'partner')).toEqual([{ account: 'old', org: 'o-old', pending: 2, lastActivity: 5 }]) // a 已經有、b 刪過
-    expect(migrateSources(profiles, 'new', null).map(x => x.account)).toEqual(['partner', 'old']) // 最近用過的在前
-    expect(migrateSources(profiles, null, null)).toEqual([])
-    expect(migrateSources([prof('old', ['local_x.json'])], 'brand-new', null)).toEqual([{ account: 'old', org: 'o-old', pending: 1, lastActivity: 1 }]) // 目標還沒有資料夾
+    expect(migrateSources(profiles, 'new', ['partner'])).toEqual([{ account: 'old', org: 'o-old', pending: 2, lastActivity: 5 }]) // a 已經有、b 刪過
+    expect(migrateSources(profiles, 'new', ['partner', 'old'])).toEqual([]) // 同步夥伴有好幾個：都不列
+    expect(migrateSources(profiles, 'new').map(x => x.account)).toEqual(['partner', 'old']) // 最近用過的在前
+    expect(migrateSources(profiles, null)).toEqual([])
+    expect(migrateSources([prof('old', ['local_x.json'])], 'brand-new')).toEqual([{ account: 'old', org: 'o-old', pending: 1, lastActivity: 1 }]) // 目標還沒有資料夾
   })
 
   test('不認得的桌面帳號：組織正好對到一個 braid 新增的帳號就借它的名稱；認得 id 的同組織帳號不借、對到兩個也不借', async () => {
@@ -625,6 +678,30 @@ describe('自動同步：複製側欄紀錄', () => {
     expect(json(m.files['/a/local_x.json']?.text).title).toBe('X 在 b 改過')
     // 換回 a：剛寫回 a 的 x 也是複本，不再寫去 b
     expect(await mirrorSessions(m.io, SPEC, '/a', '/b', '/', 'all', TRASH, memory)).toEqual({ created: 0, updated: 0, deleted: 0 })
+  })
+
+  test('三個帳號：複本不寫回它的來源、目標已經有的不寫，目標還沒有的照樣轉過去（後來才加進同步的帳號）', async () => {
+    const m = memFs({ '/a/local_x.json': { text: r('x', { title: 'X' }), mtime: 10 }, '/b/local_y.json': { text: r('y'), mtime: 5 } }, ['/a', '/b', '/c'])
+    const memory = {}
+    // 先只有 a、b：x 寫進 b
+    expect(await mirrorSessions(m.io, SPEC, '/a', '/b', '/', 'all', TRASH, memory)).toEqual({ created: 1, updated: 0, deleted: 0 })
+    // 之後才加進 c，app 換成 b：b 的 x 是 a 來的複本，不寫回 a，但 c 還沒有，照樣轉過去；b 自己的 y 兩邊都寫
+    const before = m.writes.length
+    expect(await mirrorSessions(m.io, SPEC, '/b', '/a', '/', 'all', TRASH, memory)).toEqual({ created: 1, updated: 0, deleted: 0 })
+    expect(await mirrorSessions(m.io, SPEC, '/b', '/c', '/', 'all', TRASH, memory)).toEqual({ created: 2, updated: 0, deleted: 0 })
+    expect(m.writes.slice(before).sort()).toEqual(['/a/local_y.json', '/c/local_x.json', '/c/local_y.json'])
+    expect(json(m.files['/c/local_x.json']?.text).title).toBe('X')
+    // 再換成 c：c 的 x、y 都是複本，a、b 都有了，一筆都不寫
+    const again = m.writes.length
+    expect(await mirrorSessions(m.io, SPEC, '/c', '/a', '/', 'all', TRASH, memory)).toEqual({ created: 0, updated: 0, deleted: 0 })
+    expect(await mirrorSessions(m.io, SPEC, '/c', '/b', '/', 'all', TRASH, memory)).toEqual({ created: 0, updated: 0, deleted: 0 })
+    expect(m.writes.length).toBe(again)
+  })
+
+  test('0.12.0 以前記的複本（沒有來源）：照舊一律不寫出去', async () => {
+    const m = memFs({ '/b/local_x.json': { text: r('x'), mtime: 10 } }, ['/a', '/b', '/c'])
+    const memory = { '/b': { 'local_x.json': `10:${r('x').length}` } }
+    expect(await mirrorSessions(m.io, SPEC, '/b', '/c', '/', 'all', TRASH, memory)).toEqual({ created: 0, updated: 0, deleted: 0 })
   })
 
   test('遷移工具「還原」拿掉的紀錄：另一邊的複本沒動過就不帶回來，在那邊用過才帶回來', async () => {

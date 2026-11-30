@@ -5,6 +5,7 @@ import type {
   BraidKeep,
   BraidMirror,
   BraidMirrorProblem,
+  BraidMirrorTarget,
   BraidPlatform,
   BraidProfile,
   BraidSignIn,
@@ -32,6 +33,8 @@ const LEGACY_COLORS: Record<string, string> = { '#3b6fe0': '#2a78d6', '#14a38e':
 export const DEFAULT_USES: BraidUses = { switch: false, sync: false, policy: false }
 export const DEFAULT_SWITCH: BraidSwitch = { on: true, fiveHour: 90, sevenDay: 95, order: [] }
 export const DEFAULT_SYNC: BraidSync = { on: false, pair: [], all: true, folders: [] }
+/** 一起同步的帳號最多幾個：每多一個，每分鐘就多列一次它的側欄資料夾（WSL 的 /mnt/c 上一次 1～2 秒） */
+export const MAX_SYNC = 6
 export const DEFAULT_KEEP: BraidKeep = { deletedDays: 30, toolCopies: 5 }
 export const KEEP_DAYS_CHOICES = [7, 30, 90] as const
 export const KEEP_COPIES_CHOICES = [3, 5, 10] as const
@@ -65,7 +68,8 @@ export function normalizeSync(x: unknown): BraidSync {
   const folders = Array.isArray(x.folders) ? x.folders.filter((v): v is string => typeof v === 'string' && v !== '') : []
   return {
     on: x.on === true,
-    pair: Array.isArray(x.pair) ? x.pair.filter((v): v is string => typeof v === 'string' && v !== '').slice(0, 2) : [],
+    // 一起同步的帳號：2 個以上（0.12.0 以前只能 2 個）；重複的只留一個
+    pair: Array.isArray(x.pair) ? [...new Set(x.pair.filter((v): v is string => typeof v === 'string' && v !== ''))].slice(0, MAX_SYNC) : [],
     // 預設全部；沒有 all 欄位的舊設定，挑過資料夾的維持只同步挑的
     all: x.all === true || (x.all === undefined && folders.length === 0),
     folders,
@@ -124,9 +128,24 @@ export function fmtBytes(n: number): string {
 
 const PROBLEMS: readonly BraidMirrorProblem[] = ['no-desktop', 'no-active', 'no-spec', 'no-target', 'failed']
 
+function normalizeMirrorTarget(x: unknown): BraidMirrorTarget | null {
+  if (!isObj(x)) return null
+  const to = str(x.to)
+  if (!to) return null
+  return {
+    to,
+    toOrg: str(x.toOrg),
+    created: num(x.created, 0),
+    updated: num(x.updated, 0),
+    deleted: num(x.deleted, 0),
+    problem: PROBLEMS.find(p => p === x.problem) ?? null,
+    detail: str(x.detail),
+  }
+}
+
 export function normalizeMirror(x: unknown): BraidMirror | null {
   if (!isObj(x) || typeof x.at !== 'number') return null
-  return {
+  const base = {
     at: x.at,
     active: str(x.active),
     to: str(x.to),
@@ -137,6 +156,41 @@ export function normalizeMirror(x: unknown): BraidMirror | null {
     problem: PROBLEMS.find(p => p === x.problem) ?? null,
     detail: str(x.detail),
   }
+  // 0.12.0 以前只有一個對象、沒有 targets：用 to 補一筆，畫面與提示照樣讀得懂
+  const targets = Array.isArray(x.targets)
+    ? x.targets.map(normalizeMirrorTarget).filter((t): t is BraidMirrorTarget => t !== null)
+    : base.to
+      ? [{ to: base.to, toOrg: base.toOrg, created: base.created, updated: base.updated, deleted: base.deleted, problem: base.problem === 'no-target' || base.problem === 'failed' ? base.problem : null, detail: base.detail }]
+      : []
+  return { ...base, targets }
+}
+
+/**
+ * 把每個帳號各自的結果併成一次的結果：筆數加起來；to 是第一個同步成的（都沒成就是第一個）。
+ * 只有部分帳號沒同步成時整次不算失敗（problem 是 null），每個帳號的問題看 targets；全部都沒成才把第一個的問題當成整次的。
+ */
+export function combineMirror(base: Pick<BraidMirror, 'at' | 'active'>, targets: readonly BraidMirrorTarget[]): BraidMirror {
+  const ok = targets.filter(t => !t.problem)
+  const lead = ok[0] ?? targets[0] ?? null
+  const failedAll = targets.length > 0 && ok.length === 0
+  return {
+    at: base.at,
+    active: base.active,
+    to: lead?.to ?? null,
+    toOrg: lead?.toOrg ?? null,
+    created: targets.reduce((n, t) => n + t.created, 0),
+    updated: targets.reduce((n, t) => n + t.updated, 0),
+    deleted: targets.reduce((n, t) => n + t.deleted, 0),
+    problem: failedAll ? (lead?.problem ?? null) : null,
+    detail: failedAll ? (lead?.detail ?? null) : null,
+    targets: [...targets],
+  }
+}
+
+/** 這次同步成的帳號（桌面 app 登入的是 current 時）：用量提示說「對話都已同步過去」只算這些。 */
+export function syncedTargets(m: BraidMirror | null, current: string | null): string[] {
+  if (!m || !current || m.active !== current || m.problem) return []
+  return m.targets.filter(t => !t.problem).map(t => t.to)
 }
 
 /** 使用者輸入的資料夾路徑：去掉前後空白、貼上時常帶的引號、結尾的斜線（根目錄除外）；空的回 null。 */
@@ -461,24 +515,54 @@ export function foldersOf(profiles: readonly BraidProfile[], account: string): M
   return out
 }
 
-export type SyncRow = { path: string; mine: number; theirs: number; checked: boolean }
+/** mine：目前帳號的對話數；theirs：每個同步夥伴各自的，順序和傳進來的夥伴一樣。 */
+export type SyncRow = { path: string; mine: number; theirs: number[]; checked: boolean }
 
-/** 同步夥伴：一對帳號裡不是目前這個的那個；目前帳號不在這一對裡就沒有。 */
-export function partnerOf(sync: BraidSync, current: string | null): string | null {
-  if (!current || sync.pair.length !== 2 || !sync.pair.includes(current)) return null
-  return sync.pair.find(id => id !== current) ?? null
+/** 一起同步的帳號（去掉重複）；少於 2 個就是沒設定。 */
+export function syncGroup(sync: BraidSync): string[] {
+  const group = [...new Set(sync.pair)]
+  return group.length >= 2 ? group : []
+}
+
+/** 同步夥伴：同一組裡不是目前這個的其他帳號，照設定的順序；目前帳號不在這一組裡就沒有。 */
+export function partnersOf(sync: BraidSync, current: string | null): string[] {
+  const group = syncGroup(sync)
+  if (!current || !group.includes(current)) return []
+  return group.filter(id => id !== current)
 }
 
 /**
- * 自動同步這次要做什麼：從桌面 app 現在登入的帳號，複製到同一對裡的另一個帳號。
- * 沒開、app 的帳號不在這一對裡、或只同步挑的資料夾卻還沒挑，就不做。
- * 只寫沒登入的那個帳號：目前帳號的資料夾 app 開著時會蓋回去（見 mirror.ts）。
+ * 自動同步這次要做什麼：從桌面 app 現在登入的帳號，複製到同一組裡的其他每個帳號。
+ * 沒開、app 的帳號不在這一組裡、或只同步挑的資料夾卻還沒挑，就不做。
+ * 只寫沒登入的帳號：目前帳號的資料夾 app 開著時會蓋回去（見 mirror.ts）。
+ * order 是「換帳號的順序」：先寫最可能換過去的那個，換帳號那一刻來不及寫完時，它最可能已經是最新的。
  */
-export function mirrorTarget(sync: BraidSync, active: string | null): { from: string; to: string; scope: 'all' | readonly string[] } | null {
-  const to = partnerOf(sync, active)
-  if (!sync.on || !active || !to || to === active) return null
+export function mirrorTargets(
+  sync: BraidSync,
+  active: string | null,
+  order: readonly string[] = [],
+): { from: string; to: string[]; scope: 'all' | readonly string[] } | null {
+  const to = partnersOf(sync, active)
+  if (!sync.on || !active || to.length === 0) return null
   if (!sync.all && sync.folders.length === 0) return null
-  return { from: active, to, scope: sync.all ? 'all' : sync.folders }
+  const rank = (id: string) => {
+    const i = order.indexOf(id)
+    return i < 0 ? order.length : i
+  }
+  const sorted = to.map((id, i) => ({ id, i })).sort((a, b) => rank(a.id) - rank(b.id) || a.i - b.i).map(x => x.id)
+  return { from: active, to: sorted, scope: sync.all ? 'all' : sync.folders }
+}
+
+/** 加一個帳號進同步：目前帳號不在組裡就一起加進去。 */
+export function joinSync(sync: BraidSync, current: string, id: string): BraidSync {
+  const group = [...new Set([...sync.pair, current, id])].slice(0, MAX_SYNC)
+  return { ...sync, pair: group }
+}
+
+/** 從同步拿掉一個帳號：剩不到 2 個就整組清掉、同步關掉（不然開著卻沒對象）。 */
+export function leaveSync(sync: BraidSync, id: string): BraidSync {
+  const group = sync.pair.filter(x => x !== id)
+  return group.length >= 2 ? { ...sync, pair: group } : { ...sync, on: false, pair: [] }
 }
 
 /**
@@ -495,14 +579,15 @@ export function syncRequest(
   return { from: partner, projects: sync.folders, presets: 'folders' }
 }
 
-/** 同步範圍的勾選清單：兩個帳號的資料夾聯集，勾過的排前面，其餘照對話數排。 */
-export function syncRows(profiles: readonly BraidProfile[], mine: string, partner: string, picked: readonly string[]): SyncRow[] {
+/** 同步範圍的勾選清單：所有一起同步的帳號的資料夾聯集，勾過的排前面，其餘照對話數排。 */
+export function syncRows(profiles: readonly BraidProfile[], mine: string, partners: readonly string[], picked: readonly string[]): SyncRow[] {
   const a = foldersOf(profiles, mine)
-  const b = foldersOf(profiles, partner)
-  const paths = new Set([...a.keys(), ...b.keys(), ...picked])
+  const others = partners.map(id => foldersOf(profiles, id))
+  const paths = new Set([...a.keys(), ...others.flatMap(m => [...m.keys()]), ...picked])
+  const total = (r: SyncRow) => r.mine + r.theirs.reduce((n, x) => n + x, 0)
   return [...paths]
-    .map(path => ({ path, mine: a.get(path) ?? 0, theirs: b.get(path) ?? 0, checked: picked.includes(path) }))
-    .sort((x, y) => Number(y.checked) - Number(x.checked) || y.mine + y.theirs - (x.mine + x.theirs) || x.path.localeCompare(y.path))
+    .map(path => ({ path, mine: a.get(path) ?? 0, theirs: others.map(m => m.get(path) ?? 0), checked: picked.includes(path) }))
+    .sort((x, y) => Number(y.checked) - Number(x.checked) || total(y) - total(x) || x.path.localeCompare(y.path))
 }
 
 // ── 遷移：一次性的動作 ──
@@ -516,7 +601,7 @@ const recordId = (name: string) => name.replace(/^local_/, '').replace(/\.json$/
  * 其他帳號在這台電腦、還沒搬到 target（桌面 app 現在登入的帳號）的對話：target 沒有同名的紀錄、也沒刪過（和遷移工具略過的一樣）。
  * 不列 exclude（同步夥伴：同步會把對話帶過來）。搬完了就是 0、自然不再列——不用另外記「搬過了」。
  */
-export function migrateSources(profiles: readonly BraidProfile[], target: string | null, exclude: string | null): MigrateSource[] {
+export function migrateSources(profiles: readonly BraidProfile[], target: string | null, exclude: readonly string[] = []): MigrateSource[] {
   if (!target) return []
   const have = new Set<string>()
   const gone = new Set<string>()
@@ -526,7 +611,7 @@ export function migrateSources(profiles: readonly BraidProfile[], target: string
     for (const d of p.deleted ?? []) gone.add(d)
   }
   return profiles
-    .filter(p => p.account !== target && p.account !== exclude)
+    .filter(p => p.account !== target && !exclude.includes(p.account))
     .map(p => ({ account: p.account, org: p.org, lastActivity: p.lastActivity, pending: (p.names ?? []).filter(n => !have.has(n) && !gone.has(recordId(n))).length }))
     .filter(s => s.pending > 0)
     .sort((a, b) => b.lastActivity - a.lastActivity)

@@ -18,6 +18,7 @@ import type {
   BraidCredential,
   BraidKeep,
   BraidMirror,
+  BraidMirrorTarget,
   BraidPolicy,
   BraidPlatform,
   BraidUpdate,
@@ -53,7 +54,12 @@ import {
   claudeJsonAt,
   diagnosisLines,
   migrateSources,
-  mirrorTarget,
+  mirrorTargets,
+  combineMirror,
+  syncedTargets,
+  syncGroup,
+  joinSync,
+  leaveSync,
   nameOf,
   normalizeAccount,
   normalizeFolder,
@@ -71,10 +77,11 @@ import {
   PALETTE,
   COLOR_NAMES,
   parseTz,
-  partnerOf,
+  partnersOf,
   seenFromClaudeJson,
   SEVEN_DAY_CHOICES,
   syncRequest,
+  MAX_SYNC,
   switchByOf,
   syncRows,
   sameEmail,
@@ -308,9 +315,11 @@ async function diagnose($: $): Promise<string> {
   const m = await read($, mirrorAtom)
   const names = { switch: '切換', sync: '同步', policy: '歸屬' } as const
   const label = (id: string) => accounts[id]?.label ?? `帳號 ${id.slice(0, 8)}…`
+  const group = syncGroup(sy)
+  const missed = m && !m.problem ? m.targets.filter(t => t.problem).map(t => `${label(t.to)}：${t.problem}`) : []
   const sync =
-    uses?.sync && sy.pair.length === 2
-      ? `${sy.on ? '開' : '關'}，${label(sy.pair[0] as string)} ↔ ${label(sy.pair[1] as string)}${m ? `；上次 ${m.problem ? `沒同步成（${m.problem}）` : `新增 ${m.created}、更新 ${m.updated}、刪除 ${m.deleted}`}` : ''}`
+    uses?.sync && group.length >= 2
+      ? `${sy.on ? '開' : '關'}，${group.map(label).join(' ↔ ')}${m ? `；上次 ${m.problem ? `沒同步成（${m.problem}）` : `新增 ${m.created}、更新 ${m.updated}、刪除 ${m.deleted}${missed.length > 0 ? `；沒同步成：${missed.join('、')}` : ''}`}` : ''}`
       : null
   return diagnosisLines({
     version,
@@ -552,7 +561,7 @@ async function mirrorOn($: $): Promise<boolean> {
   const uses = await read($, usesAtom)
   const sy = await read($, syncAtom)
   const platform = await read($, platformAtom)
-  return !!uses?.sync && sy.on && sy.pair.length === 2 && !!platform && platform !== 'other'
+  return !!uses?.sync && sy.on && syncGroup(sy).length >= 2 && !!platform && platform !== 'other'
 }
 
 /** 一個檔現在的樣子（修改時間:大小）；不存在或讀不到是 'none'。 */
@@ -626,7 +635,7 @@ function memoryFrom(x: unknown): MirrorMemory {
 }
 
 async function mirrorOnce($: $, platform: BraidPlatform, now: number): Promise<BraidMirror> {
-  const base: BraidMirror = { at: now, active: null, to: null, toOrg: null, created: 0, updated: 0, deleted: 0, problem: null, detail: null }
+  const base: BraidMirror = { at: now, active: null, to: null, toOrg: null, created: 0, updated: 0, deleted: 0, problem: null, detail: null, targets: [] }
   pathsCache ??= await desktopPaths(desktopIo($), await desktopEnv($), platform)
   if (!pathsCache) return { ...base, problem: 'no-desktop' }
   const sep = platform === 'windows' ? '\\' : '/'
@@ -646,7 +655,7 @@ async function mirrorOnce($: $, platform: BraidPlatform, now: number): Promise<B
   }
   const active = await readActive()
   if (!active) return { ...base, problem: 'no-active' }
-  const target = mirrorTarget(await read($, syncAtom), active)
+  const target = mirrorTargets(await read($, syncAtom), active, (await read($, switchAtom)).order)
   if (!target) return { ...base, active }
   let spec = null
   try {
@@ -654,8 +663,10 @@ async function mirrorOnce($: $, platform: BraidPlatform, now: number): Promise<B
   } catch {
     spec = null
   }
-  if (!spec) return { ...base, active, to: target.to, problem: 'no-spec' }
-  const io: MirrorIo = {
+  const first = target.to[0] ?? null
+  if (!spec) return { ...base, active, to: first, problem: 'no-spec' }
+  // 每個目標各一組：每寫一筆前重看一次，使用者在 app 換成「這個」目標帳號了就停（讀不到也停，寧可這次少同步幾筆）
+  const ioFor = (to: string): MirrorIo => ({
     list: path => $.fs.list(path),
     read: path => $.fs.read(path),
     write: (path, text) => $.fs.write(path, text),
@@ -664,32 +675,47 @@ async function mirrorOnce($: $, platform: BraidPlatform, now: number): Promise<B
       await $.process.run(removeFile(platform, path), { timeoutMs: 15_000 })
       if (await $.fs.exists(path)) throw new Error(`刪不掉 ${path}`)
     },
-    // 每寫一筆前重看一次：使用者在 app 換成目標帳號了就停（讀不到也停，寧可這次少同步幾筆）
     stillInactive: async () => {
       const now = await readActive()
-      return now !== null && now !== target.to
+      return now !== null && now !== to
     },
-  }
+  })
   const root = `${pathsCache.appData}${sep}claude-code-sessions`
   const mine = (await read($, accountsAtom))[active]
-  const fromOrg = await orgDirOf(io, root, sep, active, mine?.orgId ?? null, spec)
-  const toOrg = await orgDirOf(io, root, sep, target.to, null, spec)
-  if (!toOrg) return { ...base, active, to: target.to, problem: 'no-target' }
-  if (!fromOrg) return { ...base, active, to: target.to, toOrg }
-  const archivedIndex = `${root}${sep}${active}${sep}${fromOrg}${sep}${spec.archivedIndex}`
-  await $.store.set('mirrorProbe', { ...probe, [archivedIndex]: await fileLook($, archivedIndex) })
-  try {
-    // 同步刪掉的側欄紀錄先原樣放這裡：braid-backups/sync-deleted/<帳號>/<組織>/local_<id>.json
-    const bk = pathsCache.backups
-    const trash = { dir: [bk.local, 'sync-deleted', target.to, toOrg].join(bk.sep), sep: bk.sep }
-    // 同步自己寫出去的檔記在 $.store（跨對話共用）：換帳號後不把它們原樣寫回去
-    const memory = memoryFrom(await $.store.get('mirrorMemory'))
-    const r = await mirrorSessions(io, spec, `${root}${sep}${active}${sep}${fromOrg}`, `${root}${sep}${target.to}${sep}${toOrg}`, sep, target.scope, trash, memory)
-    await $.store.set('mirrorMemory', memory)
-    return { ...base, active, to: target.to, toOrg, ...r }
-  } catch (err) {
-    return { ...base, active, to: target.to, toOrg, problem: 'failed', detail: err instanceof Error ? err.message : String(err) }
+  const probeIo = ioFor(first ?? active)
+  const fromOrg = await orgDirOf(probeIo, root, sep, active, mine?.orgId ?? null, spec)
+  if (fromOrg) {
+    const archivedIndex = `${root}${sep}${active}${sep}${fromOrg}${sep}${spec.archivedIndex}`
+    await $.store.set('mirrorProbe', { ...probe, [archivedIndex]: await fileLook($, archivedIndex) })
   }
+  // 同步自己寫出去的檔記在 $.store（跨對話共用）：換帳號後不把它們原樣寫回去
+  const memory = memoryFrom(await $.store.get('mirrorMemory'))
+  const results: BraidMirrorTarget[] = []
+  for (const to of target.to) {
+    const one: BraidMirrorTarget = { to, toOrg: null, created: 0, updated: 0, deleted: 0, problem: null, detail: null }
+    const io = ioFor(to)
+    const toOrg = await orgDirOf(io, root, sep, to, null, spec)
+    if (!toOrg) {
+      results.push({ ...one, problem: 'no-target' })
+      continue
+    }
+    if (!fromOrg) {
+      results.push({ ...one, toOrg })
+      continue
+    }
+    try {
+      // 同步刪掉的側欄紀錄先原樣放這裡：braid-backups/sync-deleted/<帳號>/<組織>/local_<id>.json
+      const bk = pathsCache.backups
+      const trash = { dir: [bk.local, 'sync-deleted', to, toOrg].join(bk.sep), sep: bk.sep }
+      const r = await mirrorSessions(io, spec, `${root}${sep}${active}${sep}${fromOrg}`, `${root}${sep}${to}${sep}${toOrg}`, sep, target.scope, trash, memory)
+      results.push({ ...one, toOrg, created: r.created, updated: r.updated, deleted: r.deleted })
+    } catch (err) {
+      // 一個帳號寫不進去不擋其他帳號
+      results.push({ ...one, toOrg, problem: 'failed', detail: err instanceof Error ? err.message : String(err) })
+    }
+    await $.store.set('mirrorMemory', memory)
+  }
+  return combineMirror({ at: now, active }, results)
 }
 
 // ── 清舊備份：同步刪掉的對話備份超過幾天、遷移工具的整份備份超過幾份就刪（使用者在面板選） ──
@@ -1002,11 +1028,14 @@ async function forget($: $, id: string): Promise<void> {
   if (account.credentialId) await removeSecret($, account.credentialId)
   await dropAccount($, id)
   await putSwitch($, sw => ({ ...sw, order: sw.order.filter(x => x !== id) }))
-  // 同步夥伴被移除：同步跟著關掉、清掉這一對，不再往它的資料夾寫（要再同步就到同步頁重新選）
-  const synced = (await read($, syncAtom)).pair.includes(id)
-  if (synced) await putSync($, s => ({ ...s, on: false, pair: [] }))
+  // 同步的帳號被移除：從同步拿掉、不再往它的資料夾寫；剩不到兩個就整組清掉、同步關掉（要再同步就到同步頁重新選）
+  const before = await read($, syncAtom)
+  const synced = before.pair.includes(id)
+  const after = synced ? leaveSync(before, id) : before
+  if (synced) await putSync($, () => after)
+  const off = synced && after.pair.length === 0
   await update($, editingAtom, () => null)
-  await say($, `已移除「${account.label}」${account.credentialId ? '，登入憑證也刪掉了' : ''}${synced ? '；和它的自動同步也關掉了' : ''}。`)
+  await say($, `已移除「${account.label}」${account.credentialId ? '，登入憑證也刪掉了' : ''}${off ? '；和它的自動同步也關掉了' : synced ? '；也不再同步到它，其他帳號照常同步' : ''}。`)
 }
 
 // ── 歸屬（依資料夾決定帳號）──────────────────────────────────
@@ -1265,7 +1294,7 @@ async function migrateNudge($: $, current: string): Promise<{ name: string; pend
   if ((await read($, migrateAskedAtom)).includes(current)) return null
   const uses = await read($, usesAtom)
   const sy = await read($, syncAtom)
-  const sources = migrateSources(desktop.profiles, current, uses?.sync && sy.on ? partnerOf(sy, current) : null)
+  const sources = migrateSources(desktop.profiles, current, uses?.sync && sy.on ? partnersOf(sy, current) : [])
   const top = sources[0]
   if (!top) return null
   return { name: nameOf(await read($, accountsAtom), top.account, desktop.profiles), pending: top.pending, more: sources.length - 1 }
@@ -1376,8 +1405,8 @@ async function bandNotice($: $): Promise<Notice | null> {
   const now = await $.clock.now()
   const sy = await read($, syncAtom)
   const m = await read($, mirrorAtom)
-  // 桌面 app 的這個帳號有在自動同步：對話已經複製到另一個帳號，在 app 換過去就能接著做
-  const syncedTo = uses?.sync && sy.on && m && m.active === current && m.to && !m.problem ? m.to : null
+  // 桌面 app 的這個帳號有在自動同步：對話已經複製到這些帳號，在 app 換過去就能接著做
+  const syncedTo = uses?.sync && sy.on ? syncedTargets(m, current) : []
 
   // 用量快用完：提醒在桌面 app 換成哪個帳號（braid 不替你換）。不看歸屬：歸屬只管新頁歸誰
   const by = switchByOf(await read($, signInAtom))
@@ -1385,7 +1414,9 @@ async function bandNotice($: $): Promise<Notice | null> {
   if (band) {
     const reset = fmtReset(band.resetsAt, now, await read($, tzAtom))
     const head = band.kind === 'out' ? `${cur.label} ${WINDOW_NAMES[band.window]}用量用完了` : `${cur.label} ${WINDOW_NAMES[band.window]}用量 ${band.pct}%`
-    const synced = by === 'desktop' && syncedTo ? mirrorName(accounts, syncedTo, m?.toOrg ?? null) : null
+    // 建議換的帳號有同步到就說它；沒有建議（都到門檻了）才退回第一個同步到的；建議的帳號沒同步到就不說「已同步過去」
+    const pick = band.next ? (syncedTo.includes(band.next.id) ? band.next.id : null) : (syncedTo[0] ?? null)
+    const synced = by === 'desktop' && pick ? mirrorName(accounts, pick, m?.targets.find(t => t.to === pick)?.toOrg ?? null) : null
     const detail = by === 'login'
       ? `${band.next ? `用 /login 換成「${band.next.label}」` : '用 /login 換成另一個帳號'}就能接著做，這段對話不用搬。`
       : synced
@@ -1640,7 +1671,7 @@ async function drawAccounts($: $, ui: UI, width: number) {
   // 和這個對話的帳號一起自動同步：在桌面 app 換過去就能接著做
   const uses = await read($, usesAtom)
   const sy = await read($, syncAtom)
-  const syncedWith = (id: string) => !!uses?.sync && sy.on && !!current && sy.pair.includes(current) && sy.pair.includes(id)
+  const syncedWith = (id: string) => !!uses?.sync && sy.on && partnersOf(sy, current).includes(id)
   const sw = await read($, switchAtom)
   const signIn = await read($, signInAtom)
   const by = switchByOf(signIn)
@@ -1663,7 +1694,7 @@ async function drawAccounts($: $, ui: UI, width: number) {
         </Box>
       ) : editing === `forget:${a.id}` ? (
         <Box key={`forget-ask-${a.id}`} flexDirection="row" gap={1}>
-          <Text color="warning">{`${a.credentialId ? '移除後登入憑證也會刪掉。' : '只是從清單拿掉。'}${sy.pair.includes(a.id) ? '和它的自動同步也會關掉。' : ''}`}</Text>
+          <Text color="warning">{`${a.credentialId ? '移除後登入憑證也會刪掉。' : '只是從清單拿掉。'}${sy.pair.includes(a.id) ? (syncGroup(sy).length > 2 ? '之後不再同步到它，其他帳號照常同步。' : '和它的自動同步也會關掉。') : ''}`}</Text>
           <Button key={`forget-yes-${a.id}`} label="確定移除" onPress={() => forget($, a.id)} />
           <Button key={`forget-no-${a.id}`} label="取消" onPress={() => update($, editingAtom, () => null)} />
         </Box>
@@ -2063,21 +2094,24 @@ async function drawSync($: $, ui: UI) {
       </Box>
     )
   }
-  const partner = partnerOf(sy, current)
+  const partners = partnersOf(sy, current)
+  const partner = partners[0] ?? null
+  const group = syncGroup(sy)
   const known = [...new Set([...desktop.profiles.map(p => p.account), ...Object.values(accounts).filter(a => a.source === 'desktop').map(a => a.id)])].filter(id => id !== current)
-  const rows = current && partner ? syncRows(desktop.profiles, current, partner, sy.folders) : []
+  // 還能再加進來一起同步的：這台認得、還不在組裡的桌面 app 帳號
+  const more = known.filter(id => !group.includes(id))
+  const rows = current && partner ? syncRows(desktop.profiles, current, partners, sy.folders) : []
   const cwd = await $.session.cwd()
-  const partnerName = partner ? nameOf(accounts, partner, desktop.profiles) : ''
-  const hint = sy.pair.length === 2 && !partner ? `目前的同步設定是「${nameOf(accounts, sy.pair[0] as string, desktop.profiles)}」和「${nameOf(accounts, sy.pair[1] as string, desktop.profiles)}」，這個對話的帳號不在裡面。` : null
+  const label = (id: string) => nameOf(accounts, id, desktop.profiles)
   const request = syncRequest(sy, partner)
-  // 兩邊的組織不確定相同（braid 不認得對方、或組織不同）：全部同步會把個人專案也帶過去，要講清楚
-  const mineOrg = current ? accounts[current]?.orgId : undefined
-  const theirOrg = partner ? accounts[partner]?.orgId : undefined
-  const crossOrg = !mineOrg || !theirOrg || mineOrg !== theirOrg
+  const hint = group.length >= 2 && !partner ? `目前一起同步的是${group.map(id => `「${label(id)}」`).join('、')}，這個對話的帳號不在裡面。` : null
+  // 組裡有任兩個帳號的組織不確定相同（braid 不認得、或組織不同）：全部同步會把個人專案也帶過去，要講清楚
+  const orgs = (current ? [current, ...partners] : partners).map(id => accounts[id]?.orgId)
+  const crossOrg = orgs.some(o => !o) || new Set(orgs).size > 1
   const byPath = new Map(rows.map(r => [r.path, r]))
   const counts = (path: string) => {
     const r = byPath.get(path)
-    return r && r.mine + r.theirs > 0 ? `目前 ${r.mine} · ${partnerName} ${r.theirs}` : '兩邊都還沒有對話'
+    return r && r.mine + r.theirs.reduce((n, x) => n + x, 0) > 0 ? [`目前 ${r.mine}`, ...partners.map((id, i) => `${label(id)} ${r.theirs[i] ?? 0}`)].join(' · ') : partners.length > 1 ? '都還沒有對話' : '兩邊都還沒有對話'
   }
   const drawSyncAll = () => (
     <Box key="sy-all-box" flexDirection="column">
@@ -2095,7 +2129,7 @@ async function drawSync($: $, ui: UI) {
     })
   return (
     <Box flexDirection="column" gap={1}>
-      {pageHead(ui, 'sy-head', '同步', '兩個帳號的側欄自動保持一致，額度用完換過去就能接著做。')}
+      {pageHead(ui, 'sy-head', '同步', '幾個帳號的側欄自動保持一致，額度用完換過去就能接著做。')}
       {drawMirrorStatus($, ui, sy, accounts, await read($, mirrorAtom), await $.clock.now())}
 
       {sectionHead(ui, 'sy-set-head', '設定')}
@@ -2110,16 +2144,39 @@ async function drawSync($: $, ui: UI) {
         onSelect={v => putSync($, s => ({ ...s, on: v === 'on' }))}
       />
       {!current && fine(ui, '認不出這個對話用的是哪個帳號，請在桌面 app 的對話裡打開 braid。')}
-      {current && (
+      {current && !partner && (
         <Select
           key="sy-partner"
           label="和哪個帳號同步"
-          options={[{ value: '', label: '（選一個）' }, ...known.map(id => ({ value: id, label: nameOf(accounts, id, desktop.profiles) }))]}
-          value={partner ?? ''}
+          options={[{ value: '', label: '（選一個）' }, ...known.map(id => ({ value: id, label: label(id) }))]}
+          value=""
           onSelect={v => putSync($, s => ({ ...s, pair: v ? [current, v] : [] }))}
         />
       )}
       {hint && fine(ui, hint)}
+      {current && hint && group.length < MAX_SYNC && <Button key="sy-join" label="＋ 把這個帳號也加進去" onPress={() => putSync($, s => joinSync(s, current, current))} />}
+      {current && partner && (
+        <Box key="sy-members" flexDirection="column">
+          <Text weight="semibold">一起同步的帳號</Text>
+          {fine(ui, `${label(current)}（這個對話）`, 'sy-member-self')}
+          {partners.map(id => (
+            <Box key={`sy-member-${id}`} flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+              <Text>{label(id)}</Text>
+              <Button key={`sy-drop-${id}`} label="不再同步" plain dimColor onPress={() => putSync($, s => leaveSync(s, id))} />
+            </Box>
+          ))}
+          {more.length > 0 && group.length < MAX_SYNC && (
+            <Select
+              key="sy-more"
+              label="再加一個帳號"
+              options={[{ value: '', label: '（選一個）' }, ...more.map(id => ({ value: id, label: label(id) }))]}
+              value=""
+              onSelect={v => (v ? putSync($, s => joinSync(s, current, v)) : undefined)}
+            />
+          )}
+          {partners.length > 1 && fine(ui, '桌面 app 登入哪一個，就把它的對話複製到其他每一個；先寫「換帳號的順序」排在前面的。')}
+        </Box>
+      )}
       {partner && (
         <Box key="sy-scope-box" flexDirection="column" gap={1}>
           <Select
@@ -2137,12 +2194,25 @@ async function drawSync($: $, ui: UI) {
       )}
 
       {partner && (
-        <Box key="sy-env-box" flexDirection="row" justifyContent="space-between" alignItems="center" gap={1} borderStyle="round" paddingX={1}>
-          <Box flexDirection="column" flexShrink={1}>
-            <Text weight="semibold">已儲存的環境</Text>
-            {fine(ui, '不自動同步：app 開著時寫不進去，帶過來時會請你先結束 Claude。')}
+        <Box key="sy-env-box" flexDirection="column" gap={partners.length > 1 ? 1 : 0} borderStyle="round" paddingX={1}>
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+            <Box flexDirection="column" flexShrink={1}>
+              <Text weight="semibold">已儲存的環境</Text>
+              {fine(ui, '不自動同步：app 開著時寫不進去，帶過來時會請你先結束 Claude。')}
+            </Box>
+            {partners.length === 1 && request && <Button key="sy-env" label="帶過來…" onPress={async () => say($, await launchTool($, request))} />}
           </Box>
-          {request && <Button key="sy-env" label="帶過來…" onPress={async () => say($, await launchTool($, request))} />}
+          {/* 三個以上：從哪個帳號帶，一個帳號一顆 */}
+          {partners.length > 1 &&
+            partners.map(id => {
+              const request = syncRequest(sy, id)
+              return request ? (
+                <Box key={`sy-env-row-${id}`} flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+                  <Text>{`從「${label(id)}」`}</Text>
+                  <Button key={`sy-env-${id}`} label="帶過來…" onPress={async () => say($, await launchTool($, request))} />
+                </Box>
+              ) : null
+            })}
         </Box>
       )}
 
@@ -2152,8 +2222,8 @@ async function drawSync($: $, ui: UI) {
         <Button key="sy-how-toggle" label={help === 'sync-how' ? '怎麼運作 ▾' : '怎麼運作 ▸'} plain dimColor onPress={() => update($, helpAtom, h => (h === 'sync-how' ? null : 'sync-how'))} />
         {help === 'sync-how' && (
           <Box flexDirection="column">
-            {fine(ui, '・桌面 app 開著時，大約每分鐘把現在登入的帳號的對話複製到另一個帳號；封存、登出換帳號、用量快用完時再馬上同步一次。', 'how-1')}
-            {fine(ui, '・只寫沒登入的那個帳號：app 換帳號時才會重讀，所以不用結束 Claude。', 'how-2')}
+            {fine(ui, '・桌面 app 開著時，大約每分鐘把現在登入的帳號的對話複製到其他一起同步的帳號；封存、登出換帳號、用量快用完時再馬上同步一次。', 'how-1')}
+            {fine(ui, '・只寫沒登入的帳號：app 換帳號時才會重讀，所以不用結束 Claude。', 'how-2')}
             {fine(ui, '・刪除也跟著走；刪掉之後又在另一邊用過的不刪。被刪的那筆先存到備份。', 'how-3')}
             {fine(ui, '・對話內容本來就是電腦上同一個檔，兩邊看到的是同一份。', 'how-4')}
           </Box>
@@ -2173,50 +2243,62 @@ function drawMirrorStatus($: $, ui: UI, sy: BraidSync, accounts: Record<string, 
         <Text color={tone} weight="semibold">
           {title}
         </Text>
-        {sy.on && sy.pair.length === 2 && <Button key="sy-now" label="現在同步" onPress={() => runMirror($, 'now')} />}
+        {sy.on && syncGroup(sy).length >= 2 && <Button key="sy-now" label="現在同步" onPress={() => runMirror($, 'now')} />}
       </Box>
       {flow && m?.active && m.to ? (
         <Box key="sy-flow" flexDirection="row">
           <Text>
             {chip(ui, mirrorLook(accounts, m.active, null))}
             <Text dimColor>{'  →  '}</Text>
-            {chip(ui, mirrorLook(accounts, m.to, m.toOrg))}
+            {ok.map((t, i) => (
+              <Text key={`sy-flow-${t.to}`}>
+                {i > 0 ? <Text dimColor>{'、'}</Text> : null}
+                {chip(ui, mirrorLook(accounts, t.to, t.toOrg))}
+              </Text>
+            ))}
           </Text>
         </Box>
       ) : null}
       {lines.filter((l): l is string => l !== null).map((l, i) => fine(ui, l, `sy-line-${i}`))}
     </Box>
   )
-  if (!sy.on || sy.pair.length !== 2) return card(undefined, '○ 沒開', ['打開下面的「同步」、選一個帳號，對話就會自動跟過去。'], false)
+  const group = syncGroup(sy)
+  if (!sy.on || group.length < 2) return card(undefined, '○ 沒開', ['打開下面的「同步」、選一個帳號，對話就會自動跟過去。'], false)
   if (!m) return card('success', '● 自動同步中', ['還沒同步過，馬上開始。'], false)
-  const problem: Record<NonNullable<BraidMirror['problem']>, string> = {
-    'no-desktop': '找不到桌面 app 的資料夾。',
-    'no-active': '讀不到桌面 app 現在登入哪個帳號。',
-    'no-spec': '讀不到同步規則（tool/spec.json），請重新安裝 braid。',
-    'no-target': `「${m.to ? name(m.to) : ''}」還沒在桌面 app 用過 Code 分頁：先在 app 登入它、開一個對話，之後才同步得過去。`,
-    failed: `上次同步失敗：${m.detail ?? '原因不明'}`,
-  }
-  if (m.problem) return card('warning', '⚠ 沒同步成', [problem[m.problem]], false)
-  if (m.active && !sy.pair.includes(m.active)) return card(undefined, '○ 暫停', [`桌面 app 現在登入的是「${name(m.active)}」，不在這一對裡，先不同步。`], false)
+  const problemOf = (p: NonNullable<BraidMirror['problem']>, to: string | null, detail: string | null) =>
+    ({
+      'no-desktop': '找不到桌面 app 的資料夾。',
+      'no-active': '讀不到桌面 app 現在登入哪個帳號。',
+      'no-spec': '讀不到同步規則（tool/spec.json），請重新安裝 braid。',
+      'no-target': `「${to ? name(to) : ''}」還沒在桌面 app 用過 Code 分頁：先在 app 登入它、開一個對話，之後才同步得過去。`,
+      failed: `${to && group.length > 2 ? `同步到「${name(to)}」` : '上次同步'}失敗：${detail ?? '原因不明'}`,
+    })[p]
+  if (m.problem) return card('warning', '⚠ 沒同步成', [problemOf(m.problem, m.to, m.detail)], false)
+  if (m.active && !group.includes(m.active)) return card(undefined, '○ 暫停', [`桌面 app 現在登入的是「${name(m.active)}」，不在一起同步的帳號裡，先不同步。`], false)
   if (!m.to) return card(undefined, '○ 暫停', [sy.all || sy.folders.length > 0 ? '等下一次同步。' : '還沒挑要同步的資料夾。'], false)
   const counts = [m.created && `新增 ${m.created}`, m.updated && `更新 ${m.updated}`, m.deleted && `刪除 ${m.deleted}`].filter((c): c is string => Boolean(c))
+  // 三個以上時，有的帳號同步成、有的沒有：同步成的照常畫，沒成的另外一行說原因
+  const ok = m.targets.filter(t => !t.problem)
+  const missed = m.targets.filter(t => t.problem).map(t => problemOf(t.problem as NonNullable<BraidMirror['problem']>, t.to, t.detail))
+  const toNames = ok.map(t => `「${name(t.to, t.toOrg)}」`).join('、')
   const { Svg } = ui
   if (Svg && m.active) {
     // 桌面版：兩個帳號之間編在一起的兩股線，同步中光點往右流；說明與按鈕照舊是文字與按鈕
     const from = mirrorLook(accounts, m.active, null)
     const to = mirrorLook(accounts, m.to, m.toOrg)
+    const rest = ok.filter(t => t.to !== m.to).map(t => mirrorLook(accounts, t.to, t.toOrg).label)
     const last = `上次同步 ${ago(now - m.at)}：${counts.length > 0 ? counts.join('、') : '已經一樣了'}`
     const flow = syncFlow({
       tone: 'on',
-      title: '自動同步中',
-      summary: `自動同步中：從「${from.label}」複製到「${to.label}」，換過去就看得到，不用結束 Claude；${last}`,
+      title: missed.length > 0 ? '自動同步中（有帳號沒同步成）' : '自動同步中',
+      summary: `自動同步中：從「${from.label}」複製到${toNames || `「${to.label}」`}，換過去就看得到，不用結束 Claude；${last}${missed.length > 0 ? `。${missed.join(' ')}` : ''}`,
       from: { label: from.label, color: from.color, caption: 'app 登入中' },
-      to: { label: to.label, color: to.color, caption: '換過去就看得到' },
+      to: { label: to.label, color: to.color, caption: rest.length > 0 ? `還有 ${rest.length} 個帳號` : '換過去就看得到' },
       chips: [ago(now - m.at), ...(counts.length > 0 ? counts : ['已經一樣了'])],
-      lines: [],
+      lines: [...(rest.length > 0 ? [`也同步到：${rest.join('、')}`] : []), ...missed],
     })
     return (
-      <Box key="sy-status" flexDirection="column" borderStyle="round" borderColor="success" paddingX={1} paddingY={1}>
+      <Box key="sy-status" flexDirection="column" borderStyle="round" borderColor={missed.length > 0 ? 'warning' : 'success'} paddingX={1} paddingY={1}>
         <Svg source={flow.source} alt={flow.alt} isInteractive />
         <Box flexDirection="row" marginTop={1}>
           <Button key="sy-now" label="現在同步" onPress={() => runMirror($, 'now')} />
@@ -2225,9 +2307,9 @@ function drawMirrorStatus($: $, ui: UI, sy: BraidSync, accounts: Record<string, 
     )
   }
   return card(
-    'success',
-    '● 自動同步中',
-    [`對話會自動複製到「${name(m.to, m.toOrg)}」：換過去就看得到，不用結束 Claude。`, `上次同步 ${ago(now - m.at)}：${counts.length > 0 ? counts.join('、') : '已經一樣了'}`],
+    missed.length > 0 ? 'warning' : 'success',
+    missed.length > 0 ? '● 自動同步中（有帳號沒同步成）' : '● 自動同步中',
+    [`對話會自動複製到${toNames || `「${name(m.to, m.toOrg)}」`}：換過去就看得到，不用結束 Claude。`, `上次同步 ${ago(now - m.at)}：${counts.length > 0 ? counts.join('、') : '已經一樣了'}`, ...missed],
     true,
   )
 }
@@ -2461,9 +2543,10 @@ async function drawMigrateHere($: $, ui: UI) {
   const uses = await read($, usesAtom)
   const sy = await read($, syncAtom)
   const tz = await read($, tzAtom)
-  const partner = uses?.sync && sy.on ? partnerOf(sy, desktop.active) : null
-  const sources = migrateSources(desktop.profiles, desktop.active, partner)
-  const partnerWaiting = !!partner && migrateSources(desktop.profiles, desktop.active, null).some(x => x.account === partner)
+  const partners = uses?.sync && sy.on ? partnersOf(sy, desktop.active) : []
+  const sources = migrateSources(desktop.profiles, desktop.active, partners)
+  const waiting = migrateSources(desktop.profiles, desktop.active).filter(x => partners.includes(x.account)).map(x => x.account)
+  const partnerWaiting = waiting.length > 0
   if (sources.length === 0 && !partnerWaiting && desktop.backups.length === 0) return null
   const target = desktop.active ? nameOf(accounts, desktop.active, desktop.profiles) : null
   return (
@@ -2484,8 +2567,8 @@ async function drawMigrateHere($: $, ui: UI) {
         </Box>
       ))}
       {sources.length > 0 && fine(ui, '開始之後：勾選要搬的資料夾與環境 → 結束 Claude（系統匣或選單列）→ 確認信箱、輸入 Y → 搬完問你要不要重開。')}
-      {partnerWaiting && partner
-        ? fine(ui, `「${nameOf(accounts, partner, desktop.profiles)}」和這個帳號在同步，對話會自動跟過來，不用搬；已儲存的環境在「同步」頁按「帶過來…」。`)
+      {partnerWaiting
+        ? fine(ui, `${[...new Set(waiting)].map(id => `「${nameOf(accounts, id, desktop.profiles)}」`).join('、')}和這個帳號在同步，對話會自動跟過來，不用搬；已儲存的環境在「同步」頁按「帶過來…」。`)
         : null}
       {desktop.backups.length > 0 ? await drawBackups($, ui) : null}
     </Box>

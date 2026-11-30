@@ -45,9 +45,12 @@ export type BraidRule = { folder: string; owner: string }
 export type BraidPolicy = { rules: BraidRule[] }
 
 export type BraidSync = {
-  /** 開著就自動同步：桌面 app 現在登入的是其中一個時，它的對話隨時複製到另一個 */
+  /** 開著就自動同步：桌面 app 現在登入的是其中一個時，它的對話隨時複製到其他每一個 */
   on: boolean
-  /** 一起同步的兩個帳號 */
+  /**
+   * 一起同步的帳號（2 個以上；0.12.0 以前只能剛好 2 個）。名稱沿用 pair，舊版讀到時只取前兩個、照樣能用。
+   * 少於 2 個就是沒設定。
+   */
   pair: string[]
   /** true＝全部資料夾（預設，之後新出現的也算）；false＝只同步 folders。切回全部時 folders 留著 */
   all: boolean
@@ -57,20 +60,37 @@ export type BraidSync = {
 /** 自動同步沒做成的原因：找不到桌面 app、讀不到它登入誰、讀不到規則、對方帳號沒有資料夾、寫入失敗。 */
 export type BraidMirrorProblem = 'no-desktop' | 'no-active' | 'no-spec' | 'no-target' | 'failed'
 
+/** 自動同步最近一次，複製到其中一個帳號的結果。 */
+export type BraidMirrorTarget = {
+  to: string
+  /** 它的組織資料夾（叫名稱用）；還沒在 app 用過是 null */
+  toOrg: string | null
+  created: number
+  updated: number
+  deleted: number
+  /** 只會是這個帳號自己的問題：還沒在 app 用過（no-target）、寫入失敗（failed） */
+  problem: BraidMirrorProblem | null
+  detail: string | null
+}
+
 /** 自動同步最近一次的結果。 */
 export type BraidMirror = {
   at: number
   /** 桌面 app 現在登入的帳號（app 的 config.json）；讀不到是 null */
   active: string | null
-  /** 複製到哪個帳號、它的組織資料夾（叫名稱用）；這次沒有對象是 null */
+  /** 第一個複製到的帳號、它的組織資料夾（叫名稱用）；這次沒有對象是 null。每個帳號各自的結果在 targets */
   to: string | null
   toOrg: string | null
+  /** 所有帳號加起來 */
   created: number
   updated: number
   deleted: number
+  /** 整次沒做成的原因；只有部分帳號沒同步成時這裡是 null，看 targets */
   problem: BraidMirrorProblem | null
   /** 寫入失敗時的訊息 */
   detail: string | null
+  /** 每個複製到的帳號各自的結果，照同步的順序（0.12.0 起；舊的紀錄讀回來時由 to 補一筆） */
+  targets: BraidMirrorTarget[]
 }
 
 /** braid 自己的新版：裝的版本、GitHub 上的版本、按了更新之後到哪一步。 */

@@ -1045,7 +1045,7 @@ describe('同步', () => {
     expect(Object.keys(w.files).filter(k => k.startsWith(`${SESS}/${P}/`) && k.endsWith('local_a.json'))).toEqual([])
     await $.command.run(RUN('同步'))
     let ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-    expect(await shows(ui, /桌面 app 現在登入的是「帳號 cccccccc…」，不在這一對裡，先不同步/)).toBe(true)
+    expect(await shows(ui, /桌面 app 現在登入的是「帳號 cccccccc…」，不在一起同步的帳號裡，先不同步/)).toBe(true)
     // 另一個帳號沒有資料夾
     w.files[`${APP}/config.json`] = JSON.stringify({ lastKnownAccountUuid: W })
     await w.store.set('sync', { ...SYNC_ON, pair: [W, other] })
@@ -1142,6 +1142,134 @@ describe('同步', () => {
     expect(Object.keys(w.files).filter(k => k.startsWith(`${WDIR}/`)).sort()).toEqual(before)
   })
 
+  // 0.12.0：同步不只兩個帳號。第三個帳號 T（另一個個人帳號，組織 OT）
+  const T = 'dddddddd-0000-4000-8000-000000000004'
+  const OT = 'org-third'
+  const THIRD = acct(T, { email: 'me3@gmail.example', orgId: OT, label: '個人 2', color: '#EDA100' })
+  const SYNC_3 = { on: true, pair: [W, P, T], all: true, folders: [] }
+
+  test('三個帳號一起同步：桌面 app 登入哪一個，就複製到其他兩個；狀態卡兩個都列', async ($, on) => {
+    const w = world(on, {
+      store: { uses: USES_ALL, sync: SYNC_3, [`account:${P}`]: PERSONAL, [`account:${T}`]: THIRD },
+      files: {
+        [`${SESS}/${W}/${OW}/local_a.json`]: rec('a', { cwd: '/w/server', title: 'A' }),
+        [`${SESS}/${T}/${OT}/local_t.json`]: rec('t', { cwd: '/side/blog', title: 'T' }),
+      },
+    })
+    const mine = Object.fromEntries(Object.entries(w.files).filter(([k]) => k.startsWith(`${SESS}/${W}/`)))
+    await $.session.start(START)
+    await w.clock.advance(3_000)
+    expect(JSON.parse(w.files[`${SESS}/${P}/${OP}/local_a.json`] ?? '{}').title).toBe('A')
+    expect(JSON.parse(w.files[`${SESS}/${T}/${OT}/local_a.json`] ?? '{}').title).toBe('A')
+    expect(w.files[`${SESS}/${P}/${OP}/local_t.json`]).toBeUndefined() // T 沒登入：它的對話等換成它時才帶出去
+    expect(Object.fromEntries(Object.entries(w.files).filter(([k]) => k.startsWith(`${SESS}/${W}/`)))).toEqual(mine) // 登入中的一個檔都不寫
+    expect(w.store.get('mirror')).toMatchObject({ active: W, to: P, problem: null, targets: [{ to: P, problem: null }, { to: T, problem: null }] })
+    await $.command.run(RUN('同步'))
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    expect(await seen(ui, /從「公司」複製到「個人」、「個人 2」/)).toBe(true)
+    await ui.unmount()
+    const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect(await shows(term, /對話會自動複製到「個人」、「個人 2」/)).toBe(true)
+    await term.unmount()
+    // 換成 T：T 的對話寫到公司與個人；A 是複本，兩邊都有了，不再寫
+    w.files[`${APP}/config.json`] = JSON.stringify({ lastKnownAccountUuid: T })
+    w.mtimes[`${APP}/config.json`] = NOW + 30_000
+    const tMine = Object.fromEntries(Object.entries(w.files).filter(([k]) => k.startsWith(`${SESS}/${T}/`)))
+    await w.clock.advance(60_000)
+    expect(w.store.get('mirror')).toMatchObject({ active: T, created: 2, updated: 0 })
+    expect(w.files[`${SESS}/${W}/${OW}/local_t.json`]).toBeDefined()
+    expect(w.files[`${SESS}/${P}/${OP}/local_t.json`]).toBeDefined()
+    expect(Object.fromEntries(Object.entries(w.files).filter(([k]) => k.startsWith(`${SESS}/${T}/`)))).toEqual(tMine)
+  })
+
+  test('三個帳號，其中一個還沒在桌面 app 用過：其他照常同步，狀態卡另外說那一個', async ($, on) => {
+    const other = 'cccccccc-0000-4000-8000-000000000003'
+    const w = world(on, {
+      store: { uses: USES_ALL, sync: { ...SYNC_3, pair: [W, other, P] }, [`account:${P}`]: PERSONAL },
+      files: { [`${SESS}/${W}/${OW}/local_a.json`]: rec('a', { cwd: '/w/server' }) },
+    })
+    await $.session.start(START)
+    await w.clock.advance(3_000)
+    expect(w.files[`${SESS}/${P}/${OP}/local_a.json`]).toBeDefined()
+    expect(w.store.get('mirror')).toMatchObject({ problem: null, to: P, targets: [{ to: other, problem: 'no-target' }, { to: P, problem: null }] })
+    await $.command.run(RUN('同步'))
+    for (const surface of SURFACES) {
+      const ui = await $.ui.mount({ ...PANE, surface })
+      expect(await seen(ui, /「帳號 cccccccc…」還沒在桌面 app 用過 Code 分頁/)).toBe(true)
+      expect(await seen(ui, /複製到「個人」/)).toBe(true)
+      await ui.unmount()
+    }
+    // 用量提示：建議換的個人帳號有同步到，照樣說「對話都已同步過去」
+    await $.session.measure(measure(92) as never)
+    await w.clock.advance(1)
+    const band = await mountBand($, 'desktop')
+    expect(await shows(band, /在桌面 app 換成「個人」就能接著做，對話都已同步過去/)).toBe(true)
+    await band.unmount()
+  })
+
+  test('同步頁：再加一個帳號、不再同步其中一個；剩一個夥伴時照舊是兩個帳號；環境從哪個帳號帶各一顆', async ($, on) => {
+    const w = world(on, {
+      store: { uses: USES_ALL, sync: SYNC_ON, [`account:${P}`]: PERSONAL, [`account:${T}`]: THIRD },
+      files: { [`${SESS}/${T}/${OT}/local_t.json`]: rec('t', { cwd: '/side/blog' }) },
+    })
+    await $.session.start(START)
+    await w.clock.advance(1)
+    await $.command.run(RUN('同步'))
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    expect(await ui.find({ key: 'sy-partner' })).toBeUndefined() // 已經有夥伴：改成成員清單
+    expect(await ui.find({ key: `sy-drop-${P}` })).toBeDefined()
+    const options = ((await ui.find({ key: 'sy-more' }))?.props.options ?? []) as { value: string }[]
+    expect(options.map(o => o.value)).toEqual(['', T])
+    await ui.select({ key: 'sy-more', value: T })
+    expect(w.store.get('sync')).toEqual({ on: true, pair: [W, P, T], all: true, folders: [] })
+    expect(await ui.find({ key: 'sy-more' })).toBeUndefined() // 認得的都加進來了
+    expect(await shows(ui, /不同組織/)).toBe(true)
+    // 三個以上：環境要從哪個帳號帶，一個一顆
+    expect(await ui.find({ key: 'sy-env' })).toBeUndefined()
+    await ui.press({ key: `sy-env-${T}` })
+    expect(w.runs.at(-1)?.argv.slice(2)).toEqual(['-From', T, '-Projects', 'all', '-Presets', 'all'])
+    // 不再同步個人：剩公司與個人 2，同步照開
+    await ui.press({ key: `sy-drop-${P}` })
+    expect(w.store.get('sync')).toEqual({ on: true, pair: [W, T], all: true, folders: [] })
+    expect(await ui.find({ key: 'sy-env' })).toBeDefined()
+    // 再拿掉最後一個夥伴：整組清掉、同步關掉
+    await ui.press({ key: `sy-drop-${T}` })
+    expect(w.store.get('sync')).toMatchObject({ on: false, pair: [] })
+    expect(await ui.find({ key: 'sy-partner' })).toBeDefined()
+    await ui.unmount()
+  })
+
+  test('這個對話的帳號不在一起同步的帳號裡：說明現在是哪幾個，可以把自己也加進去', async ($, on) => {
+    const w = world(on, { store: { uses: USES_ALL, sync: { ...SYNC_ON, pair: [P, T] }, [`account:${P}`]: PERSONAL, [`account:${T}`]: THIRD } })
+    await $.session.start(START)
+    await w.clock.advance(1)
+    await $.command.run(RUN('同步'))
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    expect(await shows(ui, /目前一起同步的是「個人」、「個人 2」，這個對話的帳號不在裡面/)).toBe(true)
+    await ui.press({ key: 'sy-join' })
+    expect((w.store.get('sync') as { pair: string[] }).pair).toEqual([P, T, W])
+    await ui.unmount()
+  })
+
+  test('移除三個裡的一個帳號：只拿掉它，其他兩個照常同步', async ($, on) => {
+    const w = world(on, {
+      store: { uses: USES_ALL, sync: SYNC_3, [`account:${P}`]: PERSONAL, [`account:${T}`]: THIRD },
+      files: { [`${SESS}/${T}/${OT}/local_t.json`]: rec('t', { cwd: '/side/blog' }) },
+    })
+    await $.session.start(START)
+    await $.command.run(RUN('帳號'))
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    await ui.press({ key: `forget-${T}` })
+    expect(await shows(ui, /之後不再同步到它，其他帳號照常同步/)).toBe(true)
+    await ui.press({ key: `forget-yes-${T}` })
+    await ui.unmount()
+    expect(w.store.get('sync')).toEqual({ on: true, pair: [W, P], all: true, folders: [] })
+    w.files[`${SESS}/${W}/${OW}/local_new.json`] = rec('new', { cwd: '/w/server' })
+    await w.clock.advance(60_000)
+    expect(w.files[`${SESS}/${P}/${OP}/local_new.json`]).toBeDefined()
+    expect(`${SESS}/${T}/${OT}/local_new.json` in w.files).toBe(false)
+  })
+
   test('沒開同步：時間到了也什麼都不寫', async ($, on) => {
     const w = world(on, { store: { uses: USES_ALL, sync: { ...SYNC_ON, on: false } }, files: { [`${SESS}/${W}/${OW}/local_a.json`]: rec('a', { cwd: '/w/server' }) } })
     await $.session.start(START)
@@ -1157,8 +1285,8 @@ describe('同步', () => {
     await w.clock.advance(3_000)
     await $.command.run(RUN('同步'))
     const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-    const options = ((await ui.find({ key: 'sy-partner' }))?.props.options ?? []) as { value: string; label: string }[]
-    expect(options.find(o => o.value === P)?.label).toBe('MiskaWu')
+    expect(await shows(ui, /^MiskaWu$/)).toBe(true) // 一起同步的帳號清單裡
+    const options = ((await ui.find({ key: 'sy-more' }))?.props.options ?? []) as { value: string; label: string }[]
     expect(options.some(o => o.value === 'tok-00000009')).toBe(false) // braid 新增的帳號不是桌面 app 帳號，不列
     expect(await seen(ui, /複製到「MiskaWu」/)).toBe(true)
     await ui.unmount()
